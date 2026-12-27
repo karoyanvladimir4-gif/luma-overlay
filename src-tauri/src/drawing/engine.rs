@@ -1,0 +1,6780 @@
+//! The drawing engine: a headless, deterministic state machine that owns two
+//! canvases (desktop + floating panel), tool parameters, selection, gestures,
+//! text editing, view transforms and history. The overlay runtime feeds it
+//! pointer events and renders its output; tests drive it directly.
+
+use super::dirty::{copy_rect, IntRect};
+use super::geometry::{rotate_point, Point, Rect};
+use super::history::{History, SceneSnapshot};
+use super::limits::*;
+use super::objects::*;
+use super::renderer::{
+    path_cache_stats, render_grid, render_laser, render_objects_layer, render_preview_object,
+    render_scene_filtered, render_scene_spotlights, render_selection_ui, reset_preview_path_cache,
+    trim_path_caches, wrap_text, Handle, LaserPoint, PathCacheStats, RenderCtx, SelectionVisual,
+    LASER_LIFETIME_MS,
+};
+use super::spatial::{SpatialBuildKey, SpatialIndex};
+use super::stroke::StrokeSmoother;
+use super::text::{next_grapheme_boundary, prev_grapheme_boundary, FontStore};
+use crate::config::settings::{parse_hex_color, AppSettings, TextAlign, WheelMode};
+use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Instant;
+use tracing::debug;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CanvasKind {
+    Desktop,
+    Panel,
+}
+
+impl CanvasKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            CanvasKind::Desktop => "Desktop",
+            CanvasKind::Panel => "Panel",
+        }
+    }
+}
+
+/// Text size bounds shared by the settings sanitiser, the engine and the
+/// toolbar quick controls (physical px at 100% zoom).
+pub const FONT_SIZE_MIN: f32 = 8.0;
+pub const FONT_SIZE_MAX: f32 = 300.0;
+/// Default text size used by the "reset font size" quick action.
+pub const DEFAULT_FONT_SIZE: f32 = 28.0;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct View {
+    pub zoom: f32,
+    pub offset: Point,
+}
+
+impl Default for View {
+    fn default() -> Self {
+        Self {
+            zoom: 1.0,
+            offset: Point::new(0.0, 0.0),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Mods {
+    pub ctrl: bool,
+    pub shift: bool,
+    pub alt: bool,
+    pub win: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PointerButton {
+    Left,
+    Right,
+    Middle,
+}
+
+/// Captured screen pixels for the screenshot tool (straight RGBA, top-down).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScreenCapture {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+/// Access to pixels underneath the overlay. Implemented with GDI in the
+/// overlay runtime and with fakes in unit tests.
+pub trait ScreenAccess {
+    fn pick_color(&self, _screen_pt: Point) -> Option<[u8; 3]> {
+        None
+    }
+    fn capture_region(&self, _screen_rect: Rect) -> Option<ScreenCapture> {
+        None
+    }
+}
+
+pub struct NoScreen;
+
+impl ScreenAccess for NoScreen {}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScreenshotResult {
+    pub region_canvas: Rect,
+    pub region_screen: Rect,
+    pub capture: ScreenCapture,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum EngineEvent {
+    DocumentChanged {
+        canvas: CanvasKind,
+    },
+    ViewChanged {
+        canvas: CanvasKind,
+    },
+    /// Tool-related parameters changed from inside the overlay (toolbar).
+    ParamsChanged(Box<ToolParams>),
+    TextEditingChanged(bool),
+    Toast(String),
+    ScreenshotCaptured(Box<ScreenshotResult>),
+}
+
+/// Live tool parameters mirrored into `AppSettings`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ToolParams {
+    pub tool: ToolKind,
+    pub color: [u8; 3],
+    pub size: f32,
+    pub opacity: f32,
+    pub smoothing: f32,
+    pub tip: TipShape,
+    pub speed_sensitive: bool,
+    pub fill_enabled: bool,
+    pub fill_color: [u8; 3],
+    pub corner_radius: f32,
+    pub polygon_sides: u32,
+    pub font_family: String,
+    pub font_size: f32,
+    pub font_bold: bool,
+    pub text_align: TextAlign,
+    pub grid_enabled: bool,
+    pub grid_size: f32,
+    pub recent_colors: Vec<String>,
+    pub tap_guard_enabled: bool,
+    pub tap_guard_distance: f32,
+    pub tap_guard_time_ms: u32,
+    pub min_point_distance: f32,
+    pub wheel_mode: WheelMode,
+    pub ctrl_wheel_zoom: bool,
+    pub zoom_sensitivity: f32,
+    pub min_zoom: f32,
+    pub max_zoom: f32,
+    pub middle_button_pan: bool,
+    pub max_undo_steps: usize,
+    pub history_memory_bytes: usize,
+    pub auto_shape_enabled: bool,
+    pub auto_shape_hold_ms: u32,
+    pub pen_pressure_enabled: bool,
+    pub pen_pressure_curve: f32,
+    pub snap_to_grid: bool,
+    pub pen_eraser_tip: bool,
+    pub pen_barrel_pan: bool,
+    pub pen_tilt_enabled: bool,
+    pub pen_palm_rejection: bool,
+}
+
+impl ToolParams {
+    pub fn from_settings(s: &AppSettings) -> Self {
+        let color = parse_hex_color(&s.drawing.color).unwrap_or([255, 59, 48]);
+        let fill_color = parse_hex_color(&s.drawing.fill_color).unwrap_or([255, 214, 10]);
+        Self {
+            tool: s.drawing.tool,
+            color,
+            size: s.drawing.size,
+            opacity: s.drawing.opacity,
+            smoothing: s.drawing.smoothing,
+            tip: s.drawing.tip,
+            speed_sensitive: s.drawing.speed_sensitive,
+            fill_enabled: s.drawing.fill_enabled,
+            fill_color,
+            corner_radius: s.drawing.corner_radius,
+            polygon_sides: s.drawing.polygon_sides,
+            font_family: s.drawing.font_family.clone(),
+            font_size: s.drawing.font_size,
+            font_bold: s.drawing.font_bold,
+            text_align: s.drawing.text_align,
+            grid_enabled: s.drawing.grid_enabled,
+            grid_size: s.drawing.grid_size,
+            recent_colors: s.drawing.recent_colors.clone(),
+            tap_guard_enabled: s.mouse.tap_guard_enabled,
+            tap_guard_distance: s.mouse.tap_guard_distance,
+            tap_guard_time_ms: s.mouse.tap_guard_time_ms,
+            min_point_distance: s.mouse.min_point_distance,
+            wheel_mode: s.mouse.wheel_mode,
+            ctrl_wheel_zoom: s.mouse.ctrl_wheel_zoom,
+            zoom_sensitivity: s.mouse.zoom_sensitivity,
+            min_zoom: s.mouse.min_zoom,
+            max_zoom: s.mouse.max_zoom,
+            middle_button_pan: s.mouse.middle_button_pan,
+            max_undo_steps: s.performance.max_undo_steps,
+            history_memory_bytes: (s.performance.history_memory_mb as usize)
+                .saturating_mul(1024 * 1024)
+                .max(1),
+            auto_shape_enabled: s.drawing.auto_shape_enabled,
+            auto_shape_hold_ms: s.drawing.auto_shape_hold_ms,
+            pen_pressure_enabled: s.drawing.pen_pressure_enabled,
+            pen_pressure_curve: s.drawing.pen_pressure_curve,
+            snap_to_grid: s.drawing.snap_to_grid,
+            pen_eraser_tip: s.drawing.pen_eraser_tip,
+            pen_barrel_pan: s.drawing.pen_barrel_pan,
+            pen_tilt_enabled: s.drawing.pen_tilt_enabled,
+            pen_palm_rejection: s.drawing.pen_palm_rejection,
+        }
+    }
+
+    /// Write every live tool parameter back into `settings`. Destructuring is
+    /// exhaustive so a new `ToolParams` field cannot be forgotten here. This
+    /// also covers parameters toggled from the overlay (pen pressure, auto
+    /// shape, grid, snap) that the WebView settings UI does not send.
+    /// Returns `true` when at least one stored value changed.
+    pub fn apply_to_settings(&self, s: &mut AppSettings) -> bool {
+        let ToolParams {
+            tool,
+            color,
+            size,
+            opacity,
+            smoothing,
+            tip,
+            speed_sensitive,
+            fill_enabled,
+            fill_color,
+            corner_radius,
+            polygon_sides,
+            font_family,
+            font_size,
+            font_bold,
+            text_align,
+            grid_enabled,
+            grid_size,
+            recent_colors,
+            tap_guard_enabled,
+            tap_guard_distance,
+            tap_guard_time_ms,
+            min_point_distance,
+            wheel_mode,
+            ctrl_wheel_zoom,
+            zoom_sensitivity,
+            min_zoom,
+            max_zoom,
+            middle_button_pan,
+            max_undo_steps,
+            history_memory_bytes,
+            auto_shape_enabled,
+            auto_shape_hold_ms,
+            pen_pressure_enabled,
+            pen_pressure_curve,
+            snap_to_grid,
+            pen_eraser_tip,
+            pen_barrel_pan,
+            pen_tilt_enabled,
+            pen_palm_rejection,
+        } = self;
+        let mut changed = false;
+        let d = &mut s.drawing;
+        let color_hex = rgb_to_hex(*color);
+        let fill_hex = rgb_to_hex(*fill_color);
+        if !d.color.eq_ignore_ascii_case(&color_hex) {
+            d.color = color_hex;
+            changed = true;
+        }
+        if !d.fill_color.eq_ignore_ascii_case(&fill_hex) {
+            d.fill_color = fill_hex;
+            changed = true;
+        }
+        if d.tool != *tool {
+            d.tool = *tool;
+            changed = true;
+        }
+        if (d.size - *size).abs() > 0.005 {
+            d.size = *size;
+            changed = true;
+        }
+        if (d.opacity - *opacity).abs() > 0.002 {
+            d.opacity = *opacity;
+            changed = true;
+        }
+        if (d.smoothing - *smoothing).abs() > 0.002 {
+            d.smoothing = *smoothing;
+            changed = true;
+        }
+        if d.tip != *tip {
+            d.tip = *tip;
+            changed = true;
+        }
+        if d.speed_sensitive != *speed_sensitive {
+            d.speed_sensitive = *speed_sensitive;
+            changed = true;
+        }
+        if d.fill_enabled != *fill_enabled {
+            d.fill_enabled = *fill_enabled;
+            changed = true;
+        }
+        if (d.corner_radius - *corner_radius).abs() > 0.005 {
+            d.corner_radius = *corner_radius;
+            changed = true;
+        }
+        if d.polygon_sides != *polygon_sides {
+            d.polygon_sides = *polygon_sides;
+            changed = true;
+        }
+        if d.font_family != *font_family {
+            d.font_family = font_family.clone();
+            changed = true;
+        }
+        if (d.font_size - *font_size).abs() > 0.005 {
+            d.font_size = *font_size;
+            changed = true;
+        }
+        if d.font_bold != *font_bold {
+            d.font_bold = *font_bold;
+            changed = true;
+        }
+        if d.text_align != *text_align {
+            d.text_align = *text_align;
+            changed = true;
+        }
+        if d.grid_enabled != *grid_enabled {
+            d.grid_enabled = *grid_enabled;
+            changed = true;
+        }
+        if (d.grid_size - *grid_size).abs() > 0.005 {
+            d.grid_size = *grid_size;
+            changed = true;
+        }
+        if d.recent_colors != *recent_colors {
+            d.recent_colors = recent_colors.clone();
+            changed = true;
+        }
+        if d.auto_shape_enabled != *auto_shape_enabled {
+            d.auto_shape_enabled = *auto_shape_enabled;
+            changed = true;
+        }
+        if d.auto_shape_hold_ms != *auto_shape_hold_ms {
+            d.auto_shape_hold_ms = *auto_shape_hold_ms;
+            changed = true;
+        }
+        if d.pen_pressure_enabled != *pen_pressure_enabled {
+            d.pen_pressure_enabled = *pen_pressure_enabled;
+            changed = true;
+        }
+        if (d.pen_pressure_curve - *pen_pressure_curve).abs() > 0.002 {
+            d.pen_pressure_curve = *pen_pressure_curve;
+            changed = true;
+        }
+        if d.snap_to_grid != *snap_to_grid {
+            d.snap_to_grid = *snap_to_grid;
+            changed = true;
+        }
+        if d.pen_eraser_tip != *pen_eraser_tip {
+            d.pen_eraser_tip = *pen_eraser_tip;
+            changed = true;
+        }
+        if d.pen_barrel_pan != *pen_barrel_pan {
+            d.pen_barrel_pan = *pen_barrel_pan;
+            changed = true;
+        }
+        if d.pen_tilt_enabled != *pen_tilt_enabled {
+            d.pen_tilt_enabled = *pen_tilt_enabled;
+            changed = true;
+        }
+        if d.pen_palm_rejection != *pen_palm_rejection {
+            d.pen_palm_rejection = *pen_palm_rejection;
+            changed = true;
+        }
+
+        let m = &mut s.mouse;
+        if m.tap_guard_enabled != *tap_guard_enabled {
+            m.tap_guard_enabled = *tap_guard_enabled;
+            changed = true;
+        }
+        if (m.tap_guard_distance - *tap_guard_distance).abs() > 0.002 {
+            m.tap_guard_distance = *tap_guard_distance;
+            changed = true;
+        }
+        if m.tap_guard_time_ms != *tap_guard_time_ms {
+            m.tap_guard_time_ms = *tap_guard_time_ms;
+            changed = true;
+        }
+        if (m.min_point_distance - *min_point_distance).abs() > 0.002 {
+            m.min_point_distance = *min_point_distance;
+            changed = true;
+        }
+        if m.wheel_mode != *wheel_mode {
+            m.wheel_mode = *wheel_mode;
+            changed = true;
+        }
+        if m.ctrl_wheel_zoom != *ctrl_wheel_zoom {
+            m.ctrl_wheel_zoom = *ctrl_wheel_zoom;
+            changed = true;
+        }
+        if (m.zoom_sensitivity - *zoom_sensitivity).abs() > 0.002 {
+            m.zoom_sensitivity = *zoom_sensitivity;
+            changed = true;
+        }
+        if (m.min_zoom - *min_zoom).abs() > 1e-4 {
+            m.min_zoom = *min_zoom;
+            changed = true;
+        }
+        if (m.max_zoom - *max_zoom).abs() > 1e-4 {
+            m.max_zoom = *max_zoom;
+            changed = true;
+        }
+        if m.middle_button_pan != *middle_button_pan {
+            m.middle_button_pan = *middle_button_pan;
+            changed = true;
+        }
+
+        let p = &mut s.performance;
+        if p.max_undo_steps != *max_undo_steps {
+            p.max_undo_steps = *max_undo_steps;
+            changed = true;
+        }
+        let memory_mb = (*history_memory_bytes / (1024 * 1024)).clamp(1, u32::MAX as usize) as u32;
+        if p.history_memory_mb != memory_mb {
+            p.history_memory_mb = memory_mb;
+            changed = true;
+        }
+        changed
+    }
+}
+
+pub struct Canvas {
+    pub kind: CanvasKind,
+    pub objects: Vec<Object>,
+    pub history: History,
+    pub next_id: u64,
+    pub next_marker: u32,
+    pub selected: Vec<u64>,
+    pub view: View,
+    /// Monotonic committed-scene revision. Bumped on every mutation that can
+    /// change committed pixels; the render cache keys on this O(1) counter
+    /// instead of re-hashing every object/stroke point each frame.
+    pub revision: u64,
+}
+
+impl Canvas {
+    pub fn new(kind: CanvasKind, history_limit: usize, history_memory_bytes: usize) -> Self {
+        Self {
+            kind,
+            objects: Vec::new(),
+            history: History::with_budget(history_limit, history_memory_bytes),
+            next_id: 1,
+            next_marker: 1,
+            selected: Vec::new(),
+            view: View::default(),
+            revision: 1,
+        }
+    }
+
+    #[inline]
+    pub fn touch_revision(&mut self) {
+        self.revision = self.revision.wrapping_add(1).max(1);
+    }
+
+    fn find(&self, id: u64) -> Option<&Object> {
+        self.objects.iter().find(|o| o.id == id)
+    }
+
+    fn alloc_id(&mut self) -> u64 {
+        let id = self.next_id.max(1);
+        self.next_id = id.saturating_add(1);
+        id
+    }
+
+    /// True when `extra` more objects can be added without exceeding the
+    /// per-canvas object budget or the JS-safe ID range.
+    pub fn has_object_capacity(&self, extra: usize) -> bool {
+        self.objects.len().saturating_add(extra) <= MAX_CANVAS_OBJECTS
+            && self.next_id <= MAX_OBJECT_ID
+    }
+
+    /// Record an undo snapshot including the current marker counter (so
+    /// "Clear all" → Undo restores numbering without duplicates).
+    fn record_before(&mut self, before: Vec<Object>) {
+        self.touch_revision();
+        let next_marker = self.next_marker;
+        self.history
+            .record_scene(SceneSnapshot::new(before, next_marker));
+    }
+}
+
+/// Total stroke + freeform points currently stored on a canvas.
+fn canvas_points_used(c: &Canvas) -> usize {
+    c.objects
+        .iter()
+        .map(|o| match &o.geometry {
+            ObjectGeometry::Stroke(s) => s.points.len(),
+            ObjectGeometry::Shape(ShapeData {
+                geometry: ShapeGeometry::Freeform(pts),
+                ..
+            }) => pts.len(),
+            _ => 0,
+        })
+        .fold(0usize, usize::saturating_add)
+}
+
+/// Total UTF-8 text bytes of text and sticky objects on a canvas.
+fn canvas_text_used(c: &Canvas) -> usize {
+    c.objects
+        .iter()
+        .map(|o| match &o.geometry {
+            ObjectGeometry::Text(t) => t.text.len(),
+            ObjectGeometry::Sticky(s) => s.text.len(),
+            _ => 0,
+        })
+        .fold(0usize, usize::saturating_add)
+}
+
+fn full_canvas_toast() -> EngineEvent {
+    EngineEvent::Toast(format!(
+        "Canvas is full ({MAX_CANVAS_OBJECTS} objects): delete something before adding more"
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// Gesture state
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+struct FreehandMeta {
+    canvas: CanvasKind,
+    kind: FreehandKind,
+    color: [u8; 3],
+    opacity: f32,
+    width: f32,
+    tip: TipShape,
+    speed_sensitive: bool,
+    seed: u32,
+}
+
+struct FreehandG {
+    meta: FreehandMeta,
+    smoother: StrokeSmoother,
+    last_significant_move_ms: f64,
+    last_significant_pos: Point,
+    recognized_preview: Option<Object>,
+}
+
+#[derive(Clone)]
+struct ShapeStyle {
+    kind: ShapeKind,
+    color: [u8; 3],
+    opacity: f32,
+    width: f32,
+    fill: Option<[u8; 3]>,
+    corner_radius: f32,
+}
+
+struct ShapeG {
+    canvas: CanvasKind,
+    style: ShapeStyle,
+    start: Point,
+    current: Point,
+    polygon_sides: u32,
+    /// Latest modifier state while dragging (Shift = constrain, Alt = from centre).
+    mods: Mods,
+}
+
+struct MoveG {
+    canvas: CanvasKind,
+    start: Point,
+    originals: Vec<Object>,
+    /// `id → index in canvas.objects` for the moving selection (the scene
+    /// order does not change during a drag, so indices stay valid).
+    index: HashMap<u64, usize>,
+    /// Last applied translation from the start point (used for in-place deltas).
+    last: Point,
+    before: Option<Vec<Object>>,
+    dirty: bool,
+}
+
+struct ResizeG {
+    canvas: CanvasKind,
+    handle: Handle,
+    /// Index of the resized object in `canvas.objects`.
+    index: usize,
+    obj_start: Object,
+    anchor_local: Point,
+    anchor_world: Point,
+    pivot_start: Point,
+    rotation: f32,
+    before: Option<Vec<Object>>,
+}
+
+struct RotateG {
+    canvas: CanvasKind,
+    /// Index of the rotated object in `canvas.objects`.
+    index: usize,
+    obj_start: Object,
+    pivot: Point,
+    start_angle: f32,
+    before: Option<Vec<Object>>,
+}
+
+struct MarqueeG {
+    canvas: CanvasKind,
+    start: Point,
+    current: Point,
+    additive: bool,
+    previous: Vec<u64>,
+}
+
+struct PanG {
+    canvas: CanvasKind,
+    start_screen: Point,
+    start_offset: Point,
+}
+
+struct EraseG {
+    canvas: CanvasKind,
+    before: Option<Vec<Object>>,
+    removed_any: bool,
+}
+
+struct StickyG {
+    canvas: CanvasKind,
+    start: Point,
+    current: Point,
+    color: [u8; 3],
+    opacity: f32,
+    text_size: f32,
+}
+
+struct SpotlightG {
+    canvas: CanvasKind,
+    start: Point,
+    current: Point,
+    opacity: f32,
+    default_radius: f32,
+}
+
+struct RulerG {
+    canvas: CanvasKind,
+    start: Point,
+    current: Point,
+    color: [u8; 3],
+    opacity: f32,
+}
+
+struct FreeformG {
+    canvas: CanvasKind,
+    points: Vec<Point>,
+    hover: Point,
+    style: ShapeStyle,
+}
+
+struct ScreenshotG {
+    start: Point,
+    current: Point,
+}
+
+enum Gesture {
+    Freehand(FreehandG),
+    Shape(ShapeG),
+    Move(MoveG),
+    Resize(ResizeG),
+    Rotate(RotateG),
+    Marquee(MarqueeG),
+    Pan(PanG),
+    Erase(EraseG),
+    Sticky(StickyG),
+    Spotlight(SpotlightG),
+    Ruler(RulerG),
+    Freeform(FreeformG),
+    Screenshot(ScreenshotG),
+}
+
+enum EditTarget {
+    Text { id: u64 },
+    Sticky { id: u64 },
+}
+
+struct TextEdit {
+    canvas: CanvasKind,
+    target: EditTarget,
+    is_new: bool,
+    before_scene: Vec<Object>,
+    original: Option<Object>,
+    caret: usize,
+}
+
+/// Cursor shapes the runtime maps to Win32 system cursors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CursorHint {
+    Arrow,
+    Crosshair,
+    IBeam,
+    Move,
+    ResizeNS,
+    ResizeEW,
+    ResizeNWSE,
+    ResizeNESW,
+    Hand,
+    SizeAll,
+}
+
+fn resize_cursor(handle: Handle) -> CursorHint {
+    match handle {
+        Handle::TopLeft | Handle::BottomRight => CursorHint::ResizeNWSE,
+        Handle::TopRight | Handle::BottomLeft => CursorHint::ResizeNESW,
+        Handle::Top | Handle::Bottom => CursorHint::ResizeNS,
+        Handle::Left | Handle::Right => CursorHint::ResizeEW,
+        Handle::Rotate => CursorHint::Hand,
+    }
+}
+
+/// Extra rendering switches supplied by the overlay runtime.
+#[derive(Clone, Copy, Debug)]
+pub struct RenderOptions {
+    pub now_ms: f64,
+    pub show_interaction_ui: bool,
+    pub allow_grid: bool,
+    pub grid_light: bool,
+    pub caret_visible: bool,
+    pub accent: [u8; 3],
+}
+
+impl Default for RenderOptions {
+    fn default() -> Self {
+        Self {
+            now_ms: 0.0,
+            show_interaction_ui: true,
+            allow_grid: true,
+            grid_light: true,
+            caret_visible: true,
+            accent: [10, 132, 255],
+        }
+    }
+}
+
+pub struct Engine {
+    pub params: ToolParams,
+    pub desktop: Canvas,
+    pub panel: Canvas,
+    pub active: CanvasKind,
+    /// Floating panel rectangle in screen-global physical pixels.
+    pub panel_rect: Rect,
+    fonts: Arc<FontStore>,
+    clipboard: Vec<Object>,
+    clipboard_source: Option<CanvasKind>,
+    gesture: Option<Gesture>,
+    preview: Option<Object>,
+    laser: Vec<LaserPoint>,
+    hover_canvas: Option<Point>,
+    hover_screen: Option<Point>,
+    text_edit: Option<TextEdit>,
+    force_select: bool,
+    tool_before_utility: Option<ToolKind>,
+    last_down: Option<(PointerButton, Point, f64)>,
+    seed_counter: u32,
+    dirty: bool,
+    /// Live stylus pressure from Windows pointer input (0.0..=1.0), if any.
+    pen_pressure: Option<f32>,
+    /// Live stylus tilt magnitude from Windows pointer input (0.0..=1.0).
+    pen_tilt: Option<f32>,
+    /// Adaptive quality: reduce cosmetic effects/preview resolution.
+    reduce_effects: bool,
+    /// Cached committed scene layers for the last rendered surface.
+    scene_cache: Option<SceneCache>,
+    /// Opaque stamp of the runtime-painted backdrop; part of the cache key.
+    backdrop_stamp: u64,
+    /// Surface-local pixels of the dynamic overlays (preview/laser/selection)
+    /// drawn on the previous frame. Only this rectangle is restored from the
+    /// committed composite layer before the next overlay pass.
+    prev_dynamic: IntRect,
+    /// Stage timings and cache/dirty information of the most recent frame.
+    render_stats: RenderStats,
+    /// Lazily rebuilt spatial index (cached AABBs + uniform grid) keyed by the
+    /// canvas revision; accelerates hit-testing, selection queries and culling.
+    spatial: RefCell<Option<SpatialIndex>>,
+}
+
+/// Per-frame diagnostics for the staged frame profiler: which cache layers
+/// were rebuilt, how long each stage took, and the dirty rectangle presented.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RenderStats {
+    pub cache_hit: bool,
+    pub base_rebuilt: bool,
+    pub objects_rebuilt: bool,
+    pub composite_rebuilt: bool,
+    pub spotlight_preview: bool,
+    pub fingerprint_us: f32,
+    pub raster_us: f32,
+    pub copy_us: f32,
+    pub overlay_us: f32,
+    pub dirty_rect: IntRect,
+    pub full_redraw: bool,
+}
+
+/// Layered committed-scene cache:
+/// * `base` — runtime-painted backdrop + grid;
+/// * `objects_layer` — transparent raster of committed non-spotlight objects;
+/// * `pixmap` — composite (`base` + spotlights + `objects_layer`) used for
+///   fast dirty-rect restores while a live preview/laser/selection is active.
+///
+/// Each layer has its own cache key so a backdrop/grid change does not
+/// re-rasterise objects and a scene edit does not repaint the backdrop.
+struct SceneCache {
+    /// Composite key; kept for diagnostics/tests (`fingerprint`).
+    fingerprint: u64,
+    base_key: u64,
+    objects_key: u64,
+    composite_valid: bool,
+    width: u32,
+    height: u32,
+    target_ptr: usize,
+    pixmap: tiny_skia::Pixmap,
+    base: tiny_skia::Pixmap,
+    objects_layer: tiny_skia::Pixmap,
+}
+
+impl SceneCache {
+    fn new(width: u32, height: u32) -> Option<Self> {
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let pixmap = tiny_skia::Pixmap::new(width, height)?;
+        let base = tiny_skia::Pixmap::new(width, height)?;
+        let objects_layer = tiny_skia::Pixmap::new(width, height)?;
+        Some(Self {
+            fingerprint: 0,
+            base_key: 0,
+            objects_key: 0,
+            composite_valid: false,
+            width,
+            height,
+            target_ptr: 0,
+            pixmap,
+            base,
+            objects_layer,
+        })
+    }
+}
+
+impl Engine {
+    pub fn new(settings: &AppSettings, fonts: Arc<FontStore>) -> Self {
+        let params = ToolParams::from_settings(settings);
+        let limit = params.max_undo_steps;
+        let budget = params.history_memory_bytes;
+        Self {
+            params,
+            desktop: Canvas::new(CanvasKind::Desktop, limit, budget),
+            panel: Canvas::new(CanvasKind::Panel, limit, budget),
+            active: CanvasKind::Desktop,
+            panel_rect: Rect::from_xywh(200.0, 150.0, 960.0, 600.0),
+            fonts,
+            clipboard: Vec::new(),
+            clipboard_source: None,
+            gesture: None,
+            preview: None,
+            laser: Vec::new(),
+            hover_canvas: None,
+            hover_screen: None,
+            text_edit: None,
+            force_select: false,
+            tool_before_utility: None,
+            last_down: None,
+            seed_counter: 0x51A7_0001,
+            dirty: true,
+            pen_pressure: None,
+            pen_tilt: None,
+            reduce_effects: false,
+            scene_cache: None,
+            backdrop_stamp: 0,
+            prev_dynamic: IntRect::EMPTY,
+            render_stats: RenderStats::default(),
+            spatial: RefCell::new(None),
+        }
+    }
+
+    /// Opaque stamp describing the backdrop the runtime painted before calling
+    /// `render_active`; any change invalidates the committed-scene cache.
+    pub fn set_backdrop_stamp(&mut self, stamp: u64) {
+        self.backdrop_stamp = stamp;
+    }
+
+    /// Release the cached committed-scene layers (called when the overlay is
+    /// dismissed or under memory pressure so full-surface buffers do not
+    /// linger while idle).
+    pub fn drop_scene_cache(&mut self) {
+        self.scene_cache = None;
+        self.prev_dynamic = IntRect::EMPTY;
+    }
+
+    /// Stage diagnostics of the last `render_active*` call.
+    pub fn last_render_stats(&self) -> RenderStats {
+        self.render_stats
+    }
+
+    /// Per-kind path cache stats (current thread) for diagnostics/profiling.
+    pub fn path_cache_stats(&self) -> PathCacheStats {
+        path_cache_stats()
+    }
+
+    /// Drop all derived caches (path/text/spatial/cached scene layers) in
+    /// response to OS memory pressure. Geometry and history are untouched.
+    pub fn trim_caches(&mut self) {
+        trim_path_caches();
+        super::icons::clear_icon_cache();
+        self.fonts.trim_caches();
+        self.scene_cache = None;
+        self.prev_dynamic = IntRect::EMPTY;
+        self.spatial.borrow_mut().take();
+    }
+
+    /// Borrowed spatial index maintained for the given canvas revision.
+    fn spatial_query_rect(&self, canvas_kind: CanvasKind, rect: Rect) -> Vec<usize> {
+        let canvas = self.canvas(canvas_kind);
+        let key = SpatialBuildKey {
+            canvas: match canvas_kind {
+                CanvasKind::Desktop => 0,
+                CanvasKind::Panel => 1,
+            },
+            revision: canvas.revision,
+        };
+        let mut cell = self.spatial.borrow_mut();
+        if cell.as_ref().map(|i| i.key()) != Some(key) {
+            *cell = Some(SpatialIndex::build(key, &canvas.objects));
+        }
+        cell.as_mut()
+            .map(|i| i.query_rect(rect))
+            .unwrap_or_default()
+    }
+
+    fn spatial_query_point(
+        &self,
+        canvas_kind: CanvasKind,
+        point: Point,
+        margin: f32,
+    ) -> Vec<usize> {
+        let canvas = self.canvas(canvas_kind);
+        let key = SpatialBuildKey {
+            canvas: match canvas_kind {
+                CanvasKind::Desktop => 0,
+                CanvasKind::Panel => 1,
+            },
+            revision: canvas.revision,
+        };
+        let mut cell = self.spatial.borrow_mut();
+        if cell.as_ref().map(|i| i.key()) != Some(key) {
+            *cell = Some(SpatialIndex::build(key, &canvas.objects));
+        }
+        cell.as_mut()
+            .map(|i| i.query_point(point, margin))
+            .unwrap_or_default()
+    }
+
+    /// Set the current stylus pressure (`None` for mouse/touch or on release).
+    /// Freehand points are modulated by it so pen strokes react to pressure.
+    pub fn set_pen_pressure(&mut self, pressure: Option<f32>) {
+        self.pen_pressure = pressure
+            .filter(|p| p.is_finite())
+            .map(|p| p.clamp(0.05, 1.0));
+    }
+
+    pub fn pen_pressure(&self) -> Option<f32> {
+        self.pen_pressure
+    }
+
+    /// Live stylus tilt magnitude (0 = upright, 1 = fully tilted), if any.
+    pub fn set_pen_tilt(&mut self, tilt: Option<f32>) {
+        self.pen_tilt = tilt.filter(|t| t.is_finite()).map(|t| t.clamp(0.0, 1.0));
+    }
+
+    pub fn pen_tilt(&self) -> Option<f32> {
+        self.pen_tilt
+    }
+
+    /// Adaptive quality switch driven by the overlay runtime's frame-time
+    /// governor: reduces cosmetic overdraw and text/sticky supersampling.
+    pub fn set_reduce_effects(&mut self, reduced: bool) {
+        self.reduce_effects = reduced;
+    }
+
+    /// Combined width multiplier for the current stylus sample: pressure curve
+    /// (0.45 light … 1.3 firm) plus tilt widening (up to +35 % when fully
+    /// tilted). Returns 1.0 for mouse/touch or disabled tablet features.
+    /// Applied per sample by the stroke smoother so every point keeps the
+    /// pressure/tilt it was drawn with. The formula lives in `crate::tablet`.
+    fn pen_width_factor(&self) -> f32 {
+        crate::tablet::width_factor(
+            self.params.pen_pressure_enabled,
+            self.pen_pressure,
+            self.params.pen_pressure_curve,
+            self.params.pen_tilt_enabled,
+            self.pen_tilt,
+        )
+    }
+
+    pub fn fonts(&self) -> &Arc<FontStore> {
+        &self.fonts
+    }
+
+    pub fn take_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.dirty)
+    }
+
+    pub fn mark_dirty(&mut self) {
+        self.desktop.touch_revision();
+        self.panel.touch_revision();
+        self.dirty = true;
+    }
+
+    /// True while a live preview (in-progress stroke / shape / freeform) exists.
+    pub fn has_preview(&self) -> bool {
+        self.preview.is_some()
+    }
+
+    pub fn canvas(&self, kind: CanvasKind) -> &Canvas {
+        match kind {
+            CanvasKind::Desktop => &self.desktop,
+            CanvasKind::Panel => &self.panel,
+        }
+    }
+
+    pub fn canvas_mut(&mut self, kind: CanvasKind) -> &mut Canvas {
+        match kind {
+            CanvasKind::Desktop => &mut self.desktop,
+            CanvasKind::Panel => &mut self.panel,
+        }
+    }
+
+    pub fn active_canvas(&self) -> &Canvas {
+        self.canvas(self.active)
+    }
+
+    fn active_canvas_mut(&mut self) -> &mut Canvas {
+        let k = self.active;
+        self.canvas_mut(k)
+    }
+
+    /// Screen-global position of the active canvas origin (canvas coordinate 0,0).
+    pub fn active_origin(&self) -> Point {
+        match self.active {
+            CanvasKind::Desktop => Point::new(0.0, 0.0),
+            CanvasKind::Panel => Point::new(self.panel_rect.x, self.panel_rect.y),
+        }
+    }
+
+    pub fn screen_to_canvas(&self, screen: Point) -> Point {
+        let view = self.active_canvas().view;
+        let origin = self.active_origin();
+        Point::new(
+            (screen.x - origin.x - view.offset.x) / view.zoom,
+            (screen.y - origin.y - view.offset.y) / view.zoom,
+        )
+    }
+
+    pub fn canvas_to_screen(&self, canvas: Point) -> Point {
+        let view = self.active_canvas().view;
+        let origin = self.active_origin();
+        Point::new(
+            origin.x + view.offset.x + canvas.x * view.zoom,
+            origin.y + view.offset.y + canvas.y * view.zoom,
+        )
+    }
+
+    /// Visible canvas region for a surface covering `surface_rect` in screen pixels.
+    pub fn visible_canvas_for(&self, surface_rect: Rect) -> Rect {
+        let a = self.screen_to_canvas(Point::new(surface_rect.x, surface_rect.y));
+        let b = self.screen_to_canvas(Point::new(surface_rect.right(), surface_rect.bottom()));
+        Rect::from_points(a, b)
+    }
+
+    pub fn effective_tool(&self) -> ToolKind {
+        if self.force_select {
+            ToolKind::Select
+        } else {
+            self.params.tool
+        }
+    }
+
+    pub fn set_force_select(&mut self, force: bool) -> Vec<EngineEvent> {
+        if self.force_select == force {
+            return Vec::new();
+        }
+        let mut events = Vec::new();
+        if force {
+            // Leaving a drawing gesture mid-flight: commit what is valid.
+            events.extend(self.finish_gesture_gracefully(&NoScreen));
+            events.extend(self.finish_text_edit(true));
+        }
+        self.force_select = force;
+        events
+    }
+
+    pub fn is_text_editing(&self) -> bool {
+        self.text_edit.is_some()
+    }
+
+    pub fn set_active_canvas(&mut self, kind: CanvasKind) -> Vec<EngineEvent> {
+        if self.active == kind {
+            return Vec::new();
+        }
+        let mut events = self.finish_text_edit(true);
+        self.cancel_gesture();
+        self.active = kind;
+        self.hover_canvas = None;
+        self.hover_screen = None;
+        self.dirty = true;
+        events.push(EngineEvent::DocumentChanged { canvas: kind });
+        events
+    }
+
+    pub fn set_panel_rect(&mut self, rect: Rect) {
+        self.panel_rect = rect;
+        self.dirty = true;
+    }
+
+    pub fn has_animation(&self, now_ms: f64) -> bool {
+        self.laser
+            .iter()
+            .any(|p| now_ms - p.time_ms < LASER_LIFETIME_MS)
+    }
+
+    pub fn is_text_blink_needed(&self) -> bool {
+        self.text_edit.is_some()
+    }
+
+    /// Commit any in-flight text edit and discard transient previews (laser,
+    /// hover, marquee). Called when the overlay is dismissed.
+    pub fn on_deactivate(&mut self) -> Vec<EngineEvent> {
+        let mut events = Vec::new();
+        events.extend(self.finish_text_edit(true));
+        events.extend(self.finish_gesture_gracefully(&NoScreen));
+        self.laser.clear();
+        self.hover_canvas = None;
+        self.hover_screen = None;
+        self.preview = None;
+        self.dirty = true;
+        events
+    }
+
+    fn next_seed(&mut self) -> u32 {
+        self.seed_counter = self
+            .seed_counter
+            .wrapping_mul(1_664_525)
+            .wrapping_add(1_013_904_223);
+        self.seed_counter
+    }
+
+    fn remember_color(&mut self, rgb: [u8; 3]) {
+        let hex = rgb_to_hex(rgb);
+        self.params
+            .recent_colors
+            .retain(|c| !c.eq_ignore_ascii_case(&hex));
+        self.params.recent_colors.insert(0, hex);
+        self.params
+            .recent_colors
+            .truncate(crate::config::settings::RECENT_COLORS_LIMIT);
+    }
+
+    // -----------------------------------------------------------------------
+    // Parameters and tools
+    // -----------------------------------------------------------------------
+
+    pub fn update_params(&mut self, new_params: ToolParams) -> Vec<EngineEvent> {
+        let mut events = Vec::new();
+        let tool_changed = new_params.tool != self.params.tool;
+        if tool_changed {
+            events.extend(self.on_tool_changed(new_params.tool));
+        }
+        let limit_changed = new_params.max_undo_steps != self.params.max_undo_steps;
+        let budget_changed = new_params.history_memory_bytes != self.params.history_memory_bytes;
+        self.params = new_params;
+        if limit_changed {
+            self.desktop.history.set_limit(self.params.max_undo_steps);
+            self.panel.history.set_limit(self.params.max_undo_steps);
+        }
+        if budget_changed {
+            self.desktop
+                .history
+                .set_memory_budget(self.params.history_memory_bytes);
+            self.panel
+                .history
+                .set_memory_budget(self.params.history_memory_bytes);
+        }
+        self.dirty = true;
+        events
+    }
+
+    fn on_tool_changed(&mut self, new_tool: ToolKind) -> Vec<EngineEvent> {
+        let mut events = Vec::new();
+        let old = self.params.tool;
+        // Finish interactions that belong to the previous tool.
+        events.extend(self.finish_gesture_gracefully(&NoScreen));
+        events.extend(self.finish_text_edit(true));
+        // Leaving freeform mid-way cancels it rather than committing.
+        if matches!(self.gesture, Some(Gesture::Freeform(_))) {
+            self.cancel_gesture();
+        }
+        if (new_tool == ToolKind::ColorPicker || new_tool == ToolKind::Screenshot)
+            && !matches!(old, ToolKind::ColorPicker | ToolKind::Screenshot)
+        {
+            self.tool_before_utility = Some(old);
+        }
+        if !matches!(new_tool, ToolKind::Select) && self.effective_tool() != ToolKind::Select {
+            self.active_canvas_mut().selected.clear();
+        }
+        events
+    }
+
+    pub fn set_tool(&mut self, tool: ToolKind) -> Vec<EngineEvent> {
+        if self.params.tool == tool {
+            return Vec::new();
+        }
+        let mut events = self.on_tool_changed(tool);
+        self.params.tool = tool;
+        self.remember_color(self.params.color);
+        self.dirty = true;
+        events.push(EngineEvent::ParamsChanged(Box::new(self.params.clone())));
+        events
+    }
+
+    pub fn set_color(&mut self, rgb: [u8; 3]) -> Vec<EngineEvent> {
+        if self.params.color == rgb {
+            return Vec::new();
+        }
+        self.params.color = rgb;
+        self.remember_color(rgb);
+        self.dirty = true;
+        vec![EngineEvent::ParamsChanged(Box::new(self.params.clone()))]
+    }
+
+    pub fn set_size(&mut self, size: f32) -> Vec<EngineEvent> {
+        let size = size.clamp(0.5, 240.0);
+        if (self.params.size - size).abs() < 1e-4 {
+            return Vec::new();
+        }
+        self.params.size = size;
+        self.dirty = true;
+        vec![EngineEvent::ParamsChanged(Box::new(self.params.clone()))]
+    }
+
+    pub fn set_opacity(&mut self, opacity: f32) -> Vec<EngineEvent> {
+        let opacity = opacity.clamp(0.05, 1.0);
+        if (self.params.opacity - opacity).abs() < 1e-4 {
+            return Vec::new();
+        }
+        self.params.opacity = opacity;
+        self.dirty = true;
+        vec![EngineEvent::ParamsChanged(Box::new(self.params.clone()))]
+    }
+
+    pub fn set_fill_enabled(&mut self, enabled: bool) -> Vec<EngineEvent> {
+        if self.params.fill_enabled == enabled {
+            return Vec::new();
+        }
+        self.params.fill_enabled = enabled;
+        self.dirty = true;
+        vec![EngineEvent::ParamsChanged(Box::new(self.params.clone()))]
+    }
+
+    pub fn toggle_grid(&mut self) -> Vec<EngineEvent> {
+        self.params.grid_enabled = !self.params.grid_enabled;
+        self.dirty = true;
+        vec![EngineEvent::ParamsChanged(Box::new(self.params.clone()))]
+    }
+
+    pub fn toggle_pen_pressure(&mut self) -> Vec<EngineEvent> {
+        self.params.pen_pressure_enabled = !self.params.pen_pressure_enabled;
+        vec![EngineEvent::ParamsChanged(Box::new(self.params.clone()))]
+    }
+
+    pub fn toggle_auto_shape(&mut self) -> Vec<EngineEvent> {
+        self.params.auto_shape_enabled = !self.params.auto_shape_enabled;
+        vec![EngineEvent::ParamsChanged(Box::new(self.params.clone()))]
+    }
+
+    /// Set the text size (physical px, 8–300) for new text/sticky objects.
+    /// While a text object or sticky note is being edited its size follows
+    /// immediately, so the user can type and resize in the same gesture.
+    pub fn set_font_size(&mut self, size: f32) -> Vec<EngineEvent> {
+        if !size.is_finite() {
+            return Vec::new();
+        }
+        let size = size.clamp(FONT_SIZE_MIN, FONT_SIZE_MAX);
+        if (self.params.font_size - size).abs() < 1e-4 {
+            return Vec::new();
+        }
+        self.params.font_size = size;
+        let mut object_changed = false;
+        if let Some(edit) = self.text_edit.as_ref() {
+            let canvas = edit.canvas;
+            let id = match edit.target {
+                EditTarget::Text { id } | EditTarget::Sticky { id } => id,
+            };
+            if let Some(obj) = self
+                .canvas_mut(canvas)
+                .objects
+                .iter_mut()
+                .find(|o| o.id == id)
+            {
+                match &mut obj.geometry {
+                    ObjectGeometry::Text(t) if (t.size - size).abs() > 1e-4 => {
+                        t.size = size;
+                        object_changed = true;
+                    }
+                    ObjectGeometry::Sticky(s) if (s.text_size - size).abs() > 1e-4 => {
+                        s.text_size = size;
+                        object_changed = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if object_changed {
+            self.refresh_edit_object();
+        }
+        self.dirty = true;
+        vec![EngineEvent::ParamsChanged(Box::new(self.params.clone()))]
+    }
+
+    /// Step the font size by `delta` px (clamped to the shared bounds).
+    pub fn adjust_font_size(&mut self, delta: f32) -> Vec<EngineEvent> {
+        self.set_font_size(self.params.font_size + delta)
+    }
+
+    pub fn set_font_bold(&mut self, bold: bool) -> Vec<EngineEvent> {
+        if self.params.font_bold == bold {
+            return Vec::new();
+        }
+        self.params.font_bold = bold;
+        self.dirty = true;
+        vec![EngineEvent::ParamsChanged(Box::new(self.params.clone()))]
+    }
+
+    pub fn toggle_font_bold(&mut self) -> Vec<EngineEvent> {
+        self.set_font_bold(!self.params.font_bold)
+    }
+
+    pub fn set_text_align(&mut self, align: TextAlign) -> Vec<EngineEvent> {
+        if self.params.text_align == align {
+            return Vec::new();
+        }
+        self.params.text_align = align;
+        self.dirty = true;
+        vec![EngineEvent::ParamsChanged(Box::new(self.params.clone()))]
+    }
+
+    pub fn toggle_snap_to_grid(&mut self) -> Vec<EngineEvent> {
+        self.params.snap_to_grid = !self.params.snap_to_grid;
+        self.dirty = true;
+        vec![EngineEvent::ParamsChanged(Box::new(self.params.clone()))]
+    }
+
+    /// Adjust input smoothing / stabiliser strength (0.0–1.0).
+    pub fn adjust_smoothing(&mut self, delta: f32) -> Vec<EngineEvent> {
+        if !delta.is_finite() {
+            return Vec::new();
+        }
+        let next = (self.params.smoothing + delta).clamp(0.0, 1.0);
+        if (self.params.smoothing - next).abs() < 1e-4 {
+            return Vec::new();
+        }
+        self.params.smoothing = next;
+        self.dirty = true;
+        vec![EngineEvent::ParamsChanged(Box::new(self.params.clone()))]
+    }
+
+    /// Timer-driven auto-shape check (called from the frame timer). While the
+    /// user holds the pointer still the in-progress stroke is previewed as a
+    /// clean shape immediately - like Notes on iPhone - without waiting for
+    /// the next mouse move or for the button release.
+    ///
+    /// Returns the canvas whose preview changed, if any.
+    pub fn auto_shape_tick(&mut self, now_ms: f64) -> Option<CanvasKind> {
+        if !self.params.auto_shape_enabled {
+            return None;
+        }
+        let hold_ms = self.params.auto_shape_hold_ms as f64;
+        if hold_ms <= 0.0 {
+            return None;
+        }
+        let Gesture::Freehand(g) = self.gesture.as_mut()? else {
+            return None;
+        };
+        if g.recognized_preview.is_some() || now_ms - g.last_significant_move_ms < hold_ms {
+            return None;
+        }
+        let pts = g.smoother.points().to_vec();
+        let obj = recognize_freehand(&pts, &g.meta)?;
+        let canvas = g.meta.canvas;
+        g.recognized_preview = Some(obj.clone());
+        self.preview = Some(obj);
+        self.dirty = true;
+        Some(canvas)
+    }
+
+    /// Cycle through the recent colours (`step` +1 / -1), starting from the
+    /// currently selected colour. Returns no events when the palette is empty.
+    pub fn cycle_color(&mut self, step: i32) -> Vec<EngineEvent> {
+        if self.params.recent_colors.is_empty() {
+            return Vec::new();
+        }
+        let current = format!(
+            "#{:02X}{:02X}{:02X}",
+            self.params.color[0], self.params.color[1], self.params.color[2]
+        );
+        let len = self.params.recent_colors.len() as i32;
+        let idx = self
+            .params
+            .recent_colors
+            .iter()
+            .position(|c| c.eq_ignore_ascii_case(&current))
+            .map(|i| i as i32)
+            .unwrap_or(-1);
+        let next = (idx + step).rem_euclid(len) as usize;
+        match parse_hex_color(&self.params.recent_colors[next]) {
+            Some(rgb) => {
+                // Do not reorder the palette here: cycling forward and back must
+                // return to the same colour.
+                self.params.color = rgb;
+                self.dirty = true;
+                vec![EngineEvent::ParamsChanged(Box::new(self.params.clone()))]
+            }
+            None => Vec::new(),
+        }
+    }
+
+    /// Insert a shape of `kind` centred at `center` (canvas coordinates).
+    pub fn insert_shape(&mut self, kind: ShapeKind, center: Point, size: f32) -> Vec<EngineEvent> {
+        let size = size.clamp(24.0, 2000.0);
+        let rect = Rect::from_xywh(center.x - size / 2.0, center.y - size / 2.0, size, size);
+        let geom = gallery_geometry(kind, rect, self.params.polygon_sides);
+        let (color, opacity, width, fill, corner, canvas) = (
+            self.params.color,
+            self.params.opacity,
+            self.params.size,
+            if self.params.fill_enabled {
+                Some(self.params.fill_color)
+            } else {
+                None
+            },
+            self.params.corner_radius,
+            self.active,
+        );
+        let c = self.canvas_mut(canvas);
+        if !c.has_object_capacity(1) {
+            return vec![full_canvas_toast()];
+        }
+        let id = c.alloc_id();
+        let obj = Object::new(
+            id,
+            ObjectGeometry::Shape(ShapeData {
+                kind,
+                geometry: geom,
+                width,
+                fill,
+                corner_radius: corner,
+            }),
+            color,
+            opacity,
+        );
+        let before = c.objects.clone();
+        c.objects.push(obj);
+        c.record_before(before);
+        c.selected.clear();
+        c.selected.push(id);
+        self.dirty = true;
+        vec![EngineEvent::DocumentChanged { canvas }]
+    }
+
+    /// Quick actions on the selection (all objects when nothing is selected).
+    pub fn apply_selection_action(&mut self, action: SelectionAction) -> Vec<EngineEvent> {
+        let canvas = self.active;
+        let (corner_radius, polygon_sides) = (self.params.corner_radius, self.params.polygon_sides);
+        let c = self.canvas_mut(canvas);
+        if c.objects.is_empty() {
+            return Vec::new();
+        }
+        let selected: std::collections::HashSet<u64> = if c.selected.is_empty() {
+            c.objects.iter().map(|o| o.id).collect()
+        } else {
+            c.selected.iter().copied().collect()
+        };
+        let before = c.objects.clone();
+        let mut changed = 0usize;
+        match action {
+            SelectionAction::BringToFront | SelectionAction::SendToBack => {
+                let mut picked = Vec::new();
+                let mut rest = Vec::new();
+                for o in c.objects.drain(..) {
+                    if selected.contains(&o.id) {
+                        picked.push(o)
+                    } else {
+                        rest.push(o)
+                    }
+                }
+                changed = picked.len();
+                if action == SelectionAction::BringToFront {
+                    rest.extend(picked);
+                    c.objects = rest;
+                } else {
+                    picked.extend(rest);
+                    c.objects = picked;
+                }
+            }
+            _ => {
+                let mut points_used = canvas_points_used(c);
+                for o in c.objects.iter_mut().filter(|o| selected.contains(&o.id)) {
+                    let old_points = match &o.geometry {
+                        ObjectGeometry::Stroke(s) => s.points.len(),
+                        _ => 0,
+                    };
+                    // Budget for this object: per-stroke cap, the remaining
+                    // canvas point budget plus the points this object already holds.
+                    let allowance = MAX_CANVAS_POINTS
+                        .saturating_sub(points_used)
+                        .saturating_add(old_points)
+                        .min(MAX_STROKE_POINTS);
+                    if let Some(new_geom) =
+                        transformed_geometry(o, action, corner_radius, polygon_sides, allowance)
+                    {
+                        if let ObjectGeometry::Stroke(s) = &new_geom {
+                            points_used = points_used
+                                .saturating_sub(old_points)
+                                .saturating_add(s.points.len());
+                        }
+                        o.geometry = new_geom;
+                        changed += 1;
+                    }
+                }
+            }
+        }
+        if changed == 0 {
+            return Vec::new();
+        }
+        c.record_before(before);
+        self.dirty = true;
+        vec![EngineEvent::DocumentChanged { canvas }]
+    }
+
+    /// Snap a point to the alignment grid when snapping is on (used while
+    /// drawing shapes so they line up exactly with grid lines).
+    fn snap_to_grid(&self, p: Point) -> Point {
+        if self.params.snap_to_grid && self.params.grid_enabled && self.params.grid_size > 0.5 {
+            let g = self.params.grid_size;
+            Point::new((p.x / g).round() * g, (p.y / g).round() * g)
+        } else {
+            p
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // View transform
+    // -----------------------------------------------------------------------
+
+    pub fn reset_view(&mut self) -> Vec<EngineEvent> {
+        let canvas = self.active_canvas_mut();
+        canvas.view = View::default();
+        self.dirty = true;
+        vec![EngineEvent::ViewChanged {
+            canvas: self.active,
+        }]
+    }
+
+    pub fn zoom_at(&mut self, screen_pt: Point, factor: f32) -> Vec<EngineEvent> {
+        if !factor.is_finite() || factor <= 0.0 {
+            return Vec::new();
+        }
+        let active = self.active;
+        let origin = self.active_origin();
+        let view = self.active_canvas().view;
+        let new_zoom = (view.zoom * factor).clamp(self.params.min_zoom, self.params.max_zoom);
+        if (new_zoom - view.zoom).abs() < 1e-5 {
+            return Vec::new();
+        }
+        let canvas_pt = Point::new(
+            (screen_pt.x - origin.x - view.offset.x) / view.zoom,
+            (screen_pt.y - origin.y - view.offset.y) / view.zoom,
+        );
+        let offset = Point::new(
+            screen_pt.x - origin.x - canvas_pt.x * new_zoom,
+            screen_pt.y - origin.y - canvas_pt.y * new_zoom,
+        );
+        let c = self.canvas_mut(active);
+        c.view = View {
+            zoom: new_zoom,
+            offset,
+        };
+        self.dirty = true;
+        vec![EngineEvent::ViewChanged { canvas: active }]
+    }
+
+    pub fn pan_by(&mut self, dx: f32, dy: f32) -> Vec<EngineEvent> {
+        if dx == 0.0 && dy == 0.0 {
+            return Vec::new();
+        }
+        let active = self.active;
+        let c = self.canvas_mut(active);
+        c.view.offset = c.view.offset.add(dx, dy);
+        self.dirty = true;
+        vec![EngineEvent::ViewChanged { canvas: active }]
+    }
+
+    // -----------------------------------------------------------------------
+    // History & editing commands
+    // -----------------------------------------------------------------------
+
+    pub fn undo(&mut self) -> Vec<EngineEvent> {
+        let mut events = self.finish_text_edit(true);
+        events.extend(self.finish_gesture_gracefully(&NoScreen));
+        self.cancel_gesture();
+        let active = self.active;
+        let changed = {
+            let c = self.canvas_mut(active);
+            let live_marker = c.next_marker;
+            let mut scene = SceneSnapshot::new(std::mem::take(&mut c.objects), live_marker);
+            let changed = c.history.undo_scene(&mut scene);
+            c.objects = scene.objects;
+            if changed {
+                // Marker numbers stay monotonic across undo (never re-issued),
+                // and a restored counter (e.g. after undoing Clear all) wins.
+                c.next_marker = live_marker.max(scene.next_marker).max(1);
+                c.selected.clear();
+                c.touch_revision();
+            }
+            changed
+        };
+        if changed {
+            self.dirty = true;
+            events.push(EngineEvent::DocumentChanged { canvas: active });
+        }
+        events
+    }
+
+    pub fn redo(&mut self) -> Vec<EngineEvent> {
+        let mut events = self.finish_text_edit(true);
+        events.extend(self.finish_gesture_gracefully(&NoScreen));
+        self.cancel_gesture();
+        let active = self.active;
+        let changed = {
+            let c = self.canvas_mut(active);
+            let mut scene = SceneSnapshot::new(std::mem::take(&mut c.objects), c.next_marker);
+            let changed = c.history.redo_scene(&mut scene);
+            c.objects = scene.objects;
+            if changed {
+                c.next_marker = scene.next_marker.max(1);
+                c.selected.clear();
+                c.touch_revision();
+            }
+            changed
+        };
+        if changed {
+            self.dirty = true;
+            events.push(EngineEvent::DocumentChanged { canvas: active });
+        }
+        events
+    }
+
+    pub fn clear_all(&mut self) -> Vec<EngineEvent> {
+        let mut events = self.finish_text_edit(true);
+        self.cancel_gesture();
+        let active = self.active;
+        let c = self.canvas_mut(active);
+        if c.objects.is_empty() {
+            return events;
+        }
+        let before = c.objects.clone();
+        c.record_before(before);
+        c.objects.clear();
+        c.selected.clear();
+        c.next_marker = 1;
+        self.preview = None;
+        self.dirty = true;
+        events.push(EngineEvent::DocumentChanged { canvas: active });
+        events
+    }
+
+    /// Add shapes described by the text DSL (see `drawing::dsl`) to the active
+    /// canvas. Returns how many shapes were created. On a parse error nothing
+    /// is changed.
+    pub fn apply_dsl(&mut self, text: &str) -> Result<usize, String> {
+        use crate::drawing::dsl::{parse_shapes, DslGeometry};
+        let shapes = parse_shapes(text).map_err(|e| e.to_string())?;
+        if shapes.is_empty() {
+            return Err("Nothing to create: add at least one shape command".into());
+        }
+        self.cancel_gesture();
+        let active = self.active;
+        let default_color = self.params.color;
+        let fill_color = self.params.fill_color;
+        let default_fill = self.params.fill_enabled;
+        let base_width = self.params.size;
+        let opacity = self.params.opacity;
+        let c = self.canvas_mut(active);
+        if !c.has_object_capacity(shapes.len()) {
+            return Err(format!(
+                "Not enough room on the canvas: {} of {MAX_CANVAS_OBJECTS} object slots are free",
+                MAX_CANVAS_OBJECTS.saturating_sub(c.objects.len())
+            ));
+        }
+        let before = c.objects.clone();
+        let mut created = 0usize;
+        for shape in &shapes {
+            let id = c.alloc_id();
+            let color = shape.color.unwrap_or(default_color);
+            let width = shape.width.unwrap_or(base_width).clamp(0.5, 240.0);
+            let (kind, geometry, corner_radius, closed) = match &shape.geometry {
+                DslGeometry::Line { start, end } => (
+                    ShapeKind::Line,
+                    ShapeGeometry::Line {
+                        start: Point::new(start.0, start.1),
+                        end: Point::new(end.0, end.1),
+                    },
+                    0.0,
+                    false,
+                ),
+                DslGeometry::Arrow { start, end } => (
+                    ShapeKind::Arrow,
+                    ShapeGeometry::Line {
+                        start: Point::new(start.0, start.1),
+                        end: Point::new(end.0, end.1),
+                    },
+                    0.0,
+                    false,
+                ),
+                DslGeometry::Rect { x, y, w, h } => (
+                    ShapeKind::Rectangle,
+                    ShapeGeometry::Rect(Rect::from_xywh(*x, *y, *w, *h)),
+                    0.0,
+                    true,
+                ),
+                DslGeometry::RoundedRect { x, y, w, h, radius } => (
+                    ShapeKind::RoundedRectangle,
+                    ShapeGeometry::Rect(Rect::from_xywh(*x, *y, *w, *h)),
+                    *radius,
+                    true,
+                ),
+                DslGeometry::Circle { cx, cy, r } => (
+                    ShapeKind::Circle,
+                    ShapeGeometry::Circle {
+                        center: Point::new(*cx, *cy),
+                        radius: *r,
+                    },
+                    0.0,
+                    true,
+                ),
+                DslGeometry::Ellipse { cx, cy, rx, ry } => (
+                    ShapeKind::Ellipse,
+                    ShapeGeometry::Ellipse(Rect::from_xywh(cx - rx, cy - ry, rx * 2.0, ry * 2.0)),
+                    0.0,
+                    true,
+                ),
+                DslGeometry::Triangle { x, y, w, h } => (
+                    ShapeKind::Triangle,
+                    ShapeGeometry::Triangle(Rect::from_xywh(*x, *y, *w, *h)),
+                    0.0,
+                    true,
+                ),
+                DslGeometry::Polygon { cx, cy, r, sides } => (
+                    ShapeKind::Polygon,
+                    ShapeGeometry::Polygon {
+                        center: Point::new(*cx, *cy),
+                        radius: *r,
+                        sides: *sides,
+                        angle_deg: 0.0,
+                    },
+                    0.0,
+                    true,
+                ),
+            };
+            let fill = if closed && (shape.fill || default_fill) {
+                Some(fill_color)
+            } else {
+                None
+            };
+            let data = ShapeData {
+                kind,
+                geometry,
+                width,
+                fill,
+                corner_radius,
+            };
+            c.objects
+                .push(Object::new(id, ObjectGeometry::Shape(data), color, opacity));
+            created += 1;
+        }
+        c.record_before(before);
+        c.selected.clear();
+        self.preview = None;
+        self.dirty = true;
+        Ok(created)
+    }
+
+    /// Snapshot the whole engine state (both canvases, views, IDs) for saving.
+    /// Pure read: does not finish gestures or text edits, so periodic autosave
+    /// can never interrupt typing. An in-progress unsaved text edit is simply
+    /// not part of the snapshot until it is committed.
+    pub fn export_session(&self, name: &str, saved_at_unix_ms: u64) -> crate::session::SessionData {
+        let snap = |c: &Canvas| crate::session::SessionCanvas {
+            objects: c.objects.clone(),
+            next_id: c.next_id,
+            next_marker: c.next_marker,
+            zoom: c.view.zoom,
+            offset_x: c.view.offset.x,
+            offset_y: c.view.offset.y,
+        };
+        let mut s = crate::session::SessionData::new(name, saved_at_unix_ms);
+        s.active_canvas = self.active;
+        s.desktop = snap(&self.desktop);
+        s.panel = snap(&self.panel);
+        // Belt and braces: anything out of the loader's ranges (e.g. extreme
+        // pan/zoom coordinates) is clamped in the snapshot so a session this
+        // engine writes can always be loaded back.
+        crate::session::sanitize_session_for_save(&mut s);
+        s
+    }
+
+    /// Replace both canvases with a saved session. The previous scene is
+    /// recorded in each canvas' undo history, so loading can be undone.
+    /// Returns the engine events produced while committing any active text edit
+    /// so the runtime can close its hidden input window and release hotkeys.
+    pub fn import_session(
+        &mut self,
+        data: &crate::session::SessionData,
+    ) -> Result<Vec<EngineEvent>, String> {
+        crate::session::validate_session(data)?;
+        let mut events = self.finish_text_edit(true);
+        self.cancel_gesture();
+        self.laser.clear();
+        self.preview = None;
+        events.retain(|e| matches!(e, EngineEvent::TextEditingChanged(_)));
+        fn apply(c: &mut Canvas, s: &crate::session::SessionCanvas) {
+            let previous = std::mem::take(&mut c.objects);
+            c.record_before(previous);
+            c.objects = s.objects.clone();
+            let max_id = c.objects.iter().map(|o| o.id).max().unwrap_or(0);
+            c.next_id = s
+                .next_id
+                .max(max_id.saturating_add(1))
+                .max(1)
+                .min(MAX_OBJECT_ID.saturating_add(1));
+            let markers = c
+                .objects
+                .iter()
+                .filter(|o| matches!(o.geometry, ObjectGeometry::Marker(_)))
+                .count() as u32;
+            c.next_marker = s
+                .next_marker
+                .max(markers.saturating_add(1))
+                .clamp(1, MAX_MARKER_COUNTER);
+            // Imported zoom uses the same wide bounds as the validator /
+            // zoom_at limits (settings allow 0.01–100), not a narrower range.
+            c.view = View {
+                zoom: if s.zoom.is_finite() {
+                    s.zoom.clamp(MIN_SESSION_ZOOM, MAX_SESSION_ZOOM)
+                } else {
+                    1.0
+                },
+                offset: Point::new(
+                    if s.offset_x.is_finite() {
+                        s.offset_x
+                    } else {
+                        0.0
+                    },
+                    if s.offset_y.is_finite() {
+                        s.offset_y
+                    } else {
+                        0.0
+                    },
+                ),
+            };
+            c.selected.clear();
+        }
+        apply(&mut self.desktop, &data.desktop);
+        apply(&mut self.panel, &data.panel);
+        self.active = data.active_canvas;
+        self.dirty = true;
+        Ok(events)
+    }
+
+    pub fn delete_selection(&mut self) -> Vec<EngineEvent> {
+        if self.text_edit.is_some() {
+            // While editing, Delete edits text (handled by text input). A global
+            // delete command commits the edit first.
+            return self.finish_text_edit(true);
+        }
+        let active = self.active;
+        let mut events = Vec::new();
+        let selected = self.active_canvas().selected.clone();
+        if selected.is_empty() {
+            return events;
+        }
+        let c = self.canvas_mut(active);
+        let before = c.objects.clone();
+        c.objects.retain(|o| !selected.contains(&o.id));
+        c.selected.clear();
+        if c.objects.len() != before.len() {
+            c.record_before(before);
+            self.dirty = true;
+            events.push(EngineEvent::DocumentChanged { canvas: active });
+        }
+        events
+    }
+
+    pub fn select_all(&mut self) -> Vec<EngineEvent> {
+        let mut events = self.finish_text_edit(true);
+        let active = self.active;
+        let c = self.canvas_mut(active);
+        c.selected = c.objects.iter().map(|o| o.id).collect();
+        self.dirty = true;
+        events.push(EngineEvent::DocumentChanged { canvas: active });
+        events
+    }
+
+    fn selected_objects(&self) -> Vec<Object> {
+        let c = self.active_canvas();
+        c.objects
+            .iter()
+            .filter(|o| c.selected.contains(&o.id))
+            .cloned()
+            .collect()
+    }
+
+    pub fn copy_selection(&mut self) -> Vec<EngineEvent> {
+        let selected = self.selected_objects();
+        if selected.is_empty() {
+            return Vec::new();
+        }
+        self.clipboard = selected;
+        self.clipboard_source = Some(self.active);
+        vec![EngineEvent::Toast(format!(
+            "Copied {} object{}",
+            self.clipboard.len(),
+            if self.clipboard.len() == 1 { "" } else { "s" }
+        ))]
+    }
+
+    pub fn paste_clipboard(&mut self) -> Vec<EngineEvent> {
+        if self.clipboard.is_empty() {
+            return Vec::new();
+        }
+        let mut events = self.finish_text_edit(true);
+        self.cancel_gesture();
+        let active = self.active;
+        if !self
+            .canvas(active)
+            .has_object_capacity(self.clipboard.len())
+        {
+            events.push(full_canvas_toast());
+            return events;
+        }
+        // Pasted points must also fit the canvas point budget.
+        let pasted_points: usize = self
+            .clipboard
+            .iter()
+            .map(|o| match &o.geometry {
+                ObjectGeometry::Stroke(s) => s.points.len(),
+                ObjectGeometry::Shape(ShapeData {
+                    geometry: ShapeGeometry::Freeform(pts),
+                    ..
+                }) => pts.len(),
+                _ => 0,
+            })
+            .sum();
+        if canvas_points_used(self.canvas(active)).saturating_add(pasted_points) > MAX_CANVAS_POINTS
+        {
+            events.push(EngineEvent::Toast(format!(
+                "Too many stroke points on this canvas (limit {MAX_CANVAS_POINTS})"
+            )));
+            return events;
+        }
+        let mut clip = self.clipboard.clone();
+        // Offset pasted objects: cascade on the same canvas, or place near the
+        // top-left of a different canvas so they are immediately visible.
+        let offset = if self.clipboard_source == Some(active) {
+            Point::new(24.0, 24.0)
+        } else {
+            let mut b: Option<Rect> = None;
+            for o in &clip {
+                let a = o.world_aabb();
+                b = Some(match b {
+                    Some(prev) => prev.union(&a),
+                    None => a,
+                });
+            }
+            match b {
+                Some(rect) => Point::new(48.0 - rect.x, 48.0 - rect.y),
+                None => Point::new(24.0, 24.0),
+            }
+        };
+        for o in &mut clip {
+            o.translate(offset.x, offset.y);
+        }
+        for o in &mut self.clipboard {
+            o.translate(24.0, 24.0);
+        }
+        let c = self.canvas_mut(active);
+        let before = c.objects.clone();
+        let mut new_ids = Vec::new();
+        for mut o in clip {
+            let id = c.alloc_id();
+            o.id = id;
+            new_ids.push(id);
+            c.objects.push(o);
+        }
+        c.record_before(before);
+        c.selected = new_ids;
+        self.dirty = true;
+        events.push(EngineEvent::DocumentChanged { canvas: active });
+        events
+    }
+
+    pub fn duplicate_selection(&mut self) -> Vec<EngineEvent> {
+        let selected = self.selected_objects();
+        if selected.is_empty() {
+            return Vec::new();
+        }
+        let mut events = self.finish_text_edit(true);
+        let active = self.active;
+        if !self.canvas(active).has_object_capacity(selected.len()) {
+            events.push(full_canvas_toast());
+            return events;
+        }
+        let duplicated_points: usize = selected
+            .iter()
+            .map(|o| match &o.geometry {
+                ObjectGeometry::Stroke(s) => s.points.len(),
+                ObjectGeometry::Shape(ShapeData {
+                    geometry: ShapeGeometry::Freeform(pts),
+                    ..
+                }) => pts.len(),
+                _ => 0,
+            })
+            .sum();
+        if canvas_points_used(self.canvas(active)).saturating_add(duplicated_points)
+            > MAX_CANVAS_POINTS
+        {
+            events.push(EngineEvent::Toast(format!(
+                "Too many stroke points on this canvas (limit {MAX_CANVAS_POINTS})"
+            )));
+            return events;
+        }
+        let c = self.canvas_mut(active);
+        let before = c.objects.clone();
+        let mut ids = Vec::new();
+        for mut o in selected {
+            o.translate(20.0, 20.0);
+            let id = c.alloc_id();
+            o.id = id;
+            ids.push(id);
+            c.objects.push(o);
+        }
+        c.record_before(before);
+        c.selected = ids;
+        self.dirty = true;
+        events.push(EngineEvent::DocumentChanged { canvas: active });
+        events
+    }
+
+    // -----------------------------------------------------------------------
+    // Text editing
+    // -----------------------------------------------------------------------
+
+    fn ensure_text_edit_finished(&mut self, events: &mut Vec<EngineEvent>) {
+        if self.text_edit.is_some() {
+            events.extend(self.finish_text_edit(true));
+        }
+    }
+
+    fn begin_edit_existing(
+        &mut self,
+        canvas: CanvasKind,
+        id: u64,
+        _now_ms: f64,
+        events: &mut Vec<EngineEvent>,
+    ) {
+        self.ensure_text_edit_finished(events);
+        let Some(obj) = self.canvas(canvas).find(id).cloned() else {
+            return;
+        };
+        let target = match &obj.geometry {
+            ObjectGeometry::Text(_) => EditTarget::Text { id },
+            ObjectGeometry::Sticky(_) => EditTarget::Sticky { id },
+            _ => return,
+        };
+        let before_scene = self.canvas(canvas).objects.clone();
+        let caret = match &obj.geometry {
+            ObjectGeometry::Text(t) => t.text.len(),
+            ObjectGeometry::Sticky(s) => s.text.len(),
+            _ => 0,
+        };
+        self.text_edit = Some(TextEdit {
+            canvas,
+            target,
+            is_new: false,
+            before_scene,
+            original: Some(obj),
+            caret,
+        });
+        self.active = canvas;
+        self.dirty = true;
+        events.push(EngineEvent::TextEditingChanged(true));
+    }
+
+    fn begin_new_text(
+        &mut self,
+        canvas: CanvasKind,
+        canvas_pt: Point,
+        _now_ms: f64,
+        events: &mut Vec<EngineEvent>,
+    ) {
+        self.ensure_text_edit_finished(events);
+        if !self.canvas(canvas).has_object_capacity(1) {
+            events.push(full_canvas_toast());
+            return;
+        }
+        let before_scene = self.canvas(canvas).objects.clone();
+        let id = self.canvas_mut(canvas).alloc_id();
+        // Normalise the family (length/control chars) so the session always
+        // passes validation and the font cache stays bounded.
+        let family = super::text::normalize_family(&self.params.font_family);
+        let size = self
+            .params
+            .font_size
+            .clamp(crate::session::MIN_TEXT_SIZE, crate::session::MAX_TEXT_SIZE);
+        let probe = self.fonts.layout(
+            " ",
+            &family,
+            size,
+            self.params.font_bold,
+            self.params.text_align,
+        );
+        let layout_size = [probe.width.max(size * 0.3), probe.height.max(size * 1.1)];
+        let obj = Object::new(
+            id,
+            ObjectGeometry::Text(TextData {
+                position: canvas_pt,
+                text: String::new(),
+                font_family: family,
+                size,
+                bold: self.params.font_bold,
+                align: self.params.text_align,
+                stretch_x: 1.0,
+                layout_size,
+            }),
+            self.params.color,
+            self.params.opacity,
+        );
+        self.canvas_mut(canvas).objects.push(obj);
+        self.text_edit = Some(TextEdit {
+            canvas,
+            target: EditTarget::Text { id },
+            is_new: true,
+            before_scene,
+            original: None,
+            caret: 0,
+        });
+        self.active = canvas;
+        self.dirty = true;
+        events.push(EngineEvent::TextEditingChanged(true));
+    }
+
+    fn begin_new_sticky_edit(
+        &mut self,
+        canvas: CanvasKind,
+        id: u64,
+        before_scene: Vec<Object>,
+        _now_ms: f64,
+        events: &mut Vec<EngineEvent>,
+    ) {
+        self.ensure_text_edit_finished(events);
+        self.text_edit = Some(TextEdit {
+            canvas,
+            target: EditTarget::Sticky { id },
+            is_new: true,
+            before_scene,
+            original: None,
+            caret: 0,
+        });
+        self.active = canvas;
+        self.dirty = true;
+        events.push(EngineEvent::TextEditingChanged(true));
+    }
+
+    /// Refresh cached layout metrics (and sticky note growth) for the edited object.
+    fn refresh_edit_object(&mut self) {
+        let Some(edit) = &self.text_edit else { return };
+        let canvas = edit.canvas;
+        let id = match edit.target {
+            EditTarget::Text { id } | EditTarget::Sticky { id } => id,
+        };
+        let fonts = self.fonts.clone();
+        let Some(c) = (match canvas {
+            CanvasKind::Desktop => Some(&mut self.desktop),
+            CanvasKind::Panel => Some(&mut self.panel),
+        }) else {
+            return;
+        };
+        c.touch_revision();
+        let Some(obj) = c.objects.iter_mut().find(|o| o.id == id) else {
+            return;
+        };
+        match &mut obj.geometry {
+            ObjectGeometry::Text(t) => {
+                let layout = fonts.layout(&t.text, &t.font_family, t.size, t.bold, t.align);
+                t.layout_size = [
+                    layout.width.max(t.size * 0.28),
+                    layout.height.max(t.size * 1.1),
+                ];
+            }
+            ObjectGeometry::Sticky(s) => {
+                // Fill the empty state with a measure call so the caret sits on the first line.
+                let lines = super::renderer::wrap_text(
+                    &fonts,
+                    &s.text,
+                    "Segoe UI",
+                    s.text_size,
+                    false,
+                    (s.rect.w - 28.0).max(8.0),
+                );
+                let line_h = s.text_size * 1.34;
+                let needed = 14.0 * 0.85 + lines.len() as f32 * line_h + 14.0;
+                if needed > s.rect.h {
+                    s.rect.h = needed;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn finish_text_edit(&mut self, commit: bool) -> Vec<EngineEvent> {
+        let Some(edit) = self.text_edit.take() else {
+            return Vec::new();
+        };
+        let mut events = Vec::new();
+        let canvas = edit.canvas;
+        let id = match edit.target {
+            EditTarget::Text { id } | EditTarget::Sticky { id } => id,
+        };
+        let current_text = self
+            .canvas(canvas)
+            .find(id)
+            .and_then(|o| match &o.geometry {
+                ObjectGeometry::Text(t) => Some(t.text.clone()),
+                ObjectGeometry::Sticky(s) => Some(s.text.clone()),
+                _ => None,
+            });
+
+        if !commit {
+            // Restore the pre-edit scene.
+            let c = self.canvas_mut(canvas);
+            c.objects = edit.before_scene;
+        } else {
+            // Blank sticky notes are still valid objects; empty text objects are discarded.
+            let is_sticky = matches!(edit.target, EditTarget::Sticky { .. });
+            let is_empty_text = !is_sticky
+                && current_text
+                    .as_deref()
+                    .map(|t| t.trim().is_empty())
+                    .unwrap_or(true);
+            let current_obj = self.canvas(canvas).find(id).cloned();
+            if is_empty_text {
+                let c = self.canvas_mut(canvas);
+                let existed_before = edit.original.is_some();
+                c.objects.retain(|o| o.id != id);
+                c.selected.retain(|s| *s != id);
+                if existed_before {
+                    c.record_before(edit.before_scene);
+                }
+            } else if edit.is_new {
+                let c = self.canvas_mut(canvas);
+                c.record_before(edit.before_scene);
+                c.selected.retain(|s| *s != id);
+            } else if current_obj != edit.original {
+                let c = self.canvas_mut(canvas);
+                c.record_before(edit.before_scene);
+            }
+        }
+        self.canvas_mut(canvas).touch_revision();
+        self.dirty = true;
+        events.push(EngineEvent::TextEditingChanged(false));
+        events.push(EngineEvent::DocumentChanged { canvas });
+        debug!("text editing finished (commit={commit})");
+        events
+    }
+
+    fn edit_object_text_mut(&mut self) -> Option<&mut String> {
+        let edit = self.text_edit.as_ref()?;
+        let id = match edit.target {
+            EditTarget::Text { id } | EditTarget::Sticky { id } => id,
+        };
+        let c = match edit.canvas {
+            CanvasKind::Desktop => &mut self.desktop,
+            CanvasKind::Panel => &mut self.panel,
+        };
+        let obj = c.objects.iter_mut().find(|o| o.id == id)?;
+        match &mut obj.geometry {
+            ObjectGeometry::Text(t) => Some(&mut t.text),
+            ObjectGeometry::Sticky(s) => Some(&mut s.text),
+            _ => None,
+        }
+    }
+
+    /// True when inserting `add_bytes` at the caret keeps both the object and
+    /// the canvas within the text byte budgets.
+    fn text_edit_can_insert(&self, add_bytes: usize) -> bool {
+        let Some(edit) = self.text_edit.as_ref() else {
+            return false;
+        };
+        let id = match edit.target {
+            EditTarget::Text { id } | EditTarget::Sticky { id } => id,
+        };
+        let c = self.canvas(edit.canvas);
+        let Some(obj) = c.find(id) else {
+            return false;
+        };
+        let current_len = match &obj.geometry {
+            ObjectGeometry::Text(t) => t.text.len(),
+            ObjectGeometry::Sticky(s) => s.text.len(),
+            _ => return false,
+        };
+        if current_len.saturating_add(add_bytes) > MAX_TEXT_BYTES {
+            return false;
+        }
+        canvas_text_used(c).saturating_add(add_bytes) <= MAX_CANVAS_TEXT_BYTES
+    }
+
+    /// Byte index of the insertion point for the active edit (clamped to the
+    /// text length and snapped down to a char boundary).
+    fn edit_caret_index(&self) -> usize {
+        if self.text_edit.is_none() {
+            return 0;
+        }
+        let len = edit_object_text_len(self);
+        let mut idx = self
+            .text_edit
+            .as_ref()
+            .map(|e| e.caret.min(len))
+            .unwrap_or(0);
+        while idx > 0 && !self.edit_text_ref().is_char_boundary(idx) {
+            idx -= 1;
+        }
+        idx
+    }
+
+    pub fn text_input_char(&mut self, ch: char) -> Vec<EngineEvent> {
+        if self.text_edit.is_none() || ch.is_control() {
+            return Vec::new();
+        }
+        if !self.text_edit_can_insert(ch.len_utf8()) {
+            return Vec::new();
+        }
+        let idx = self.edit_caret_index();
+        if let Some(text) = self.edit_object_text_mut() {
+            text.insert(idx, ch);
+        }
+        if let Some(edit) = self.text_edit.as_mut() {
+            edit.caret = idx + ch.len_utf8();
+        }
+        self.refresh_edit_object();
+        self.dirty = true;
+        Vec::new()
+    }
+
+    /// Insert a line break at the caret (text objects and sticky notes alike).
+    fn insert_edit_newline(&mut self) -> bool {
+        if self.text_edit.is_none() || !self.text_edit_can_insert(1) {
+            return false;
+        }
+        let idx = self.edit_caret_index();
+        if let Some(text) = self.edit_object_text_mut() {
+            text.insert(idx, '\n');
+        }
+        if let Some(e) = self.text_edit.as_mut() {
+            e.caret = idx + 1;
+        }
+        true
+    }
+
+    /// Handle an editing key (virtual-key code). Returns events. Applies to
+    /// text objects and sticky notes alike; Backspace/Delete/arrows operate on
+    /// grapheme clusters so combining marks and emoji are removed as a unit.
+    pub fn text_input_key(&mut self, vk: u32) -> Vec<EngineEvent> {
+        if self.text_edit.is_none() {
+            return Vec::new();
+        }
+        match vk {
+            0x1B => self.finish_text_edit(true),
+            0x0D => {
+                if self.insert_edit_newline() {
+                    self.refresh_edit_object();
+                    self.dirty = true;
+                }
+                Vec::new()
+            }
+            0x08 => {
+                // Backspace: remove the grapheme cluster before the caret.
+                let idx = self.edit_caret_index();
+                let mut new_caret = idx;
+                if idx > 0 {
+                    let prev = prev_grapheme_boundary(self.edit_text_ref(), idx);
+                    if let Some(text) = self.edit_object_text_mut() {
+                        if prev < idx
+                            && text.is_char_boundary(prev)
+                            && text.is_char_boundary(idx)
+                            && idx <= text.len()
+                        {
+                            text.replace_range(prev..idx, "");
+                            new_caret = prev;
+                        }
+                    }
+                }
+                if let Some(e) = self.text_edit.as_mut() {
+                    e.caret = new_caret;
+                }
+                self.refresh_edit_object();
+                self.dirty = true;
+                Vec::new()
+            }
+            0x2E => {
+                // Delete: remove the grapheme cluster after the caret.
+                let len = edit_object_text_len(self);
+                let idx = self.edit_caret_index();
+                if idx < len {
+                    let next = next_grapheme_boundary(self.edit_text_ref(), idx).min(len);
+                    if next > idx {
+                        if let Some(text) = self.edit_object_text_mut() {
+                            if text.is_char_boundary(idx)
+                                && text.is_char_boundary(next)
+                                && next <= text.len()
+                            {
+                                text.replace_range(idx..next, "");
+                            }
+                        }
+                    }
+                }
+                if let Some(e) = self.text_edit.as_mut() {
+                    e.caret = idx;
+                }
+                self.refresh_edit_object();
+                self.dirty = true;
+                Vec::new()
+            }
+            0x25 | 0x27 | 0x24 | 0x23 => {
+                let text = self.edit_text_ref().to_string();
+                let len = text.len();
+                let caret = self.edit_caret_index();
+                let new_caret = match vk {
+                    0x25 => prev_grapheme_boundary(&text, caret),
+                    0x27 => next_grapheme_boundary(&text, caret),
+                    0x24 => text[..caret].rfind('\n').map(|i| i + 1).unwrap_or(0),
+                    _ => text[caret..].find('\n').map(|i| caret + i).unwrap_or(len),
+                };
+                if let Some(e) = self.text_edit.as_mut() {
+                    e.caret = new_caret;
+                }
+                self.dirty = true;
+                Vec::new()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn edit_text_ref(&self) -> &str {
+        let Some(edit) = self.text_edit.as_ref() else {
+            return "";
+        };
+        let id = match edit.target {
+            EditTarget::Text { id } | EditTarget::Sticky { id } => id,
+        };
+        self.canvas(edit.canvas)
+            .find(id)
+            .and_then(|o| match &o.geometry {
+                ObjectGeometry::Text(t) => Some(t.text.as_str()),
+                ObjectGeometry::Sticky(s) => Some(s.text.as_str()),
+                _ => None,
+            })
+            .unwrap_or("")
+    }
+
+    fn caret_visual(&self) -> Option<(Point, f32)> {
+        let edit = self.text_edit.as_ref()?;
+        let id = match edit.target {
+            EditTarget::Text { id } | EditTarget::Sticky { id } => id,
+        };
+        let obj = self.canvas(edit.canvas).find(id)?;
+        match &obj.geometry {
+            ObjectGeometry::Text(t) => {
+                // Cached layout: no fresh layout allocation per blink/tick.
+                let layout =
+                    self.fonts
+                        .layout_shared(&t.text, &t.font_family, t.size, t.bold, t.align);
+                let mut caret = edit.caret.min(t.text.len());
+                while caret > 0 && !t.text.is_char_boundary(caret) {
+                    caret -= 1;
+                }
+                let prefix = &t.text[..caret];
+                let line_idx = prefix.matches('\n').count();
+                let line_prefix = prefix.rsplit('\n').next().unwrap_or("");
+                let prefix_w = self
+                    .fonts
+                    .line_width(line_prefix, &t.font_family, t.size, t.bold);
+                let line_full = t.text.split('\n').nth(line_idx).unwrap_or("");
+                let line_full_w = self
+                    .fonts
+                    .line_width(line_full, &t.font_family, t.size, t.bold);
+                let x_off = match t.align {
+                    TextAlign::Left => 0.0,
+                    TextAlign::Center => (layout.width - line_full_w) / 2.0,
+                    TextAlign::Right => layout.width - line_full_w,
+                };
+                let line_h = if layout.line_height > 0.0 {
+                    layout.line_height
+                } else {
+                    t.size * 1.25
+                };
+                let x = t.position.x + (x_off + prefix_w) * t.stretch_x;
+                let y = t.position.y + line_idx as f32 * line_h + layout.ascent * 0.06;
+                Some((Point::new(x, y), line_h * 0.92))
+            }
+            ObjectGeometry::Sticky(s) => {
+                // Caret position inside wrapped sticky lines, using the same
+                // wrapping as the renderer, so arrows/Home/End/typing in the
+                // middle of a note show the caret where the edit happens.
+                let (line_idx, prefix_w) = sticky_caret_line(&self.fonts, s, edit.caret);
+                let line_h = s.text_size * 1.34;
+                let x = s.rect.x + 14.0 + prefix_w;
+                let y = s.rect.y + 14.0 * 0.85 + line_idx as f32 * line_h;
+                Some((Point::new(x, y), line_h * 0.95))
+            }
+            _ => None,
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Hit testing & gestures
+    // -----------------------------------------------------------------------
+
+    fn zoom(&self) -> f32 {
+        self.active_canvas().view.zoom.max(0.01)
+    }
+
+    fn eraser_radius_canvas(&self) -> f32 {
+        (self.params.size * 1.6).max(10.0) / self.zoom()
+    }
+
+    /// Topmost object under `pt`. Objects are rejected by a cached-shape AABB
+    /// prefilter (computed from the same allocation-free bounds as hit-testing)
+    /// before the more expensive per-point/outline tests run.
+    fn object_at_canvas(
+        &self,
+        canvas: CanvasKind,
+        pt: Point,
+        tolerance_canvas: f32,
+    ) -> Option<usize> {
+        let c = self.canvas(canvas);
+        let ruler_tolerance = RULER_GRAB_TOLERANCE / self.zoom();
+        // Generous margin: covers text's minimum 4px inflate, the widest stroke
+        // half-width (pressure 1.3 → 0.65 w < 0.75 w in local_bounds), ruler
+        // grab radius and line-cap slack.
+        let margin = tolerance_canvas.max(4.0) + ruler_tolerance + 1.0;
+        let candidates = self.spatial_query_point(canvas, pt, margin);
+        candidates.into_iter().find(|&i| {
+            c.objects.get(i).is_some_and(|o| {
+                o.world_aabb().inflate(margin).contains(pt)
+                    && o.hit_test_scaled(pt, tolerance_canvas, ruler_tolerance)
+            })
+        })
+    }
+
+    fn handle_hit_test(&self, obj: &Object, canvas_pt: Point) -> Option<Handle> {
+        let z = self.zoom();
+        let rot = rotate_handle_position(obj, z);
+        if canvas_pt.distance(rot) <= 11.0 / z {
+            return Some(Handle::Rotate);
+        }
+        for (h, p) in resize_handle_points(obj) {
+            if canvas_pt.distance(p) <= 9.5 / z {
+                return Some(h);
+            }
+        }
+        None
+    }
+
+    fn click_count(&mut self, button: PointerButton, screen: Point, now_ms: f64) -> u8 {
+        let count = match self.last_down {
+            Some((b, p, t)) if b == button && now_ms - t <= 480.0 && p.distance(screen) <= 6.0 => 2,
+            _ => 1,
+        };
+        self.last_down = Some((button, screen, now_ms));
+        count
+    }
+
+    /// Clear the selection without touching history (used when dismissing).
+    pub fn clear_selected(&mut self) {
+        let c = self.active_canvas_mut();
+        if !c.selected.is_empty() {
+            c.selected.clear();
+            self.dirty = true;
+        }
+    }
+
+    /// Screen position of the text caret when editing (used to place the hidden input window).
+    pub fn caret_screen_point(&self) -> Option<Point> {
+        self.caret_visual().map(|(p, _)| self.canvas_to_screen(p))
+    }
+
+    /// Cursor hint for the current pointer position and tool/gesture state.
+    pub fn cursor_at(&self, screen: Point) -> CursorHint {
+        let z = self.zoom();
+        let tool = self.effective_tool();
+        let cpt = self.screen_to_canvas(screen);
+        if let Some(g) = &self.gesture {
+            match g {
+                Gesture::Pan(_) => return CursorHint::SizeAll,
+                Gesture::Move(_) => return CursorHint::Move,
+                Gesture::Resize(g) => return resize_cursor(g.handle),
+                Gesture::Rotate(_) => return CursorHint::Hand,
+                _ => {}
+            }
+        }
+        match tool {
+            ToolKind::Select => {
+                if self.active_canvas().selected.len() == 1 {
+                    let id = self.active_canvas().selected[0];
+                    if let Some(obj) = self.active_canvas().find(id) {
+                        if let Some(h) = self.handle_hit_test(obj, cpt) {
+                            return if h == Handle::Rotate {
+                                CursorHint::Hand
+                            } else {
+                                resize_cursor(h)
+                            };
+                        }
+                    }
+                }
+                if self.object_at_canvas(self.active, cpt, 6.0 / z).is_some() {
+                    CursorHint::Move
+                } else {
+                    CursorHint::Arrow
+                }
+            }
+            ToolKind::Text => CursorHint::IBeam,
+            ToolKind::Eraser
+            | ToolKind::Laser
+            | ToolKind::ColorPicker
+            | ToolKind::Spotlight
+            | ToolKind::Ruler
+            | ToolKind::Screenshot => CursorHint::Crosshair,
+            t if t.is_freehand()
+                || t.is_shape()
+                || t == ToolKind::StickyNote
+                || t == ToolKind::NumberedMarker =>
+            {
+                CursorHint::Crosshair
+            }
+            _ => CursorHint::Arrow,
+        }
+    }
+
+    pub fn hover(&mut self, screen: Point, now_ms: f64) {
+        self.hover_screen = Some(screen);
+        let canvas = self.active;
+        let cpt = self.screen_to_canvas(screen);
+        self.hover_canvas = Some(cpt);
+        let tool = self.effective_tool();
+        if tool == ToolKind::Laser {
+            self.laser.push(LaserPoint {
+                x: cpt.x,
+                y: cpt.y,
+                time_ms: now_ms,
+            });
+            self.trim_laser(now_ms);
+            self.dirty = true;
+        }
+        match &mut self.gesture {
+            Some(Gesture::Freeform(g)) => {
+                g.hover = cpt;
+                self.dirty = true;
+            }
+            Some(Gesture::Erase(_)) => self.dirty = true,
+            _ => {
+                if tool == ToolKind::Eraser {
+                    self.dirty = true;
+                }
+            }
+        }
+        let _ = canvas;
+    }
+
+    pub fn pointer_leave(&mut self) {
+        self.hover_screen = None;
+        self.hover_canvas = None;
+        self.dirty = true;
+    }
+
+    fn trim_laser(&mut self, now_ms: f64) {
+        self.laser
+            .retain(|p| now_ms - p.time_ms < LASER_LIFETIME_MS);
+        if self.laser.len() > 512 {
+            let drop = self.laser.len() - 512;
+            self.laser.drain(0..drop);
+        }
+    }
+
+    pub fn pointer_down(
+        &mut self,
+        button: PointerButton,
+        screen: Point,
+        mods: Mods,
+        now_ms: f64,
+        access: &dyn ScreenAccess,
+    ) -> Vec<EngineEvent> {
+        let mut events = Vec::new();
+        match button {
+            PointerButton::Middle => {
+                if self.params.middle_button_pan {
+                    // Commit any text edit before panning.
+                    self.ensure_text_edit_finished(&mut events);
+                    let c = self.active_canvas();
+                    self.gesture = Some(Gesture::Pan(PanG {
+                        canvas: self.active,
+                        start_screen: screen,
+                        start_offset: c.view.offset,
+                    }));
+                }
+                return events;
+            }
+            PointerButton::Right => {
+                // Right click: cancel in-progress gesture or finish edit / clear selection.
+                if self.text_edit.is_some() {
+                    events.extend(self.finish_text_edit(true));
+                    return events;
+                }
+                match self.gesture {
+                    Some(Gesture::Freeform(_)) => {
+                        self.cancel_gesture();
+                        return events;
+                    }
+                    Some(_) => {
+                        // Cancel freehand/shape previews; transforms commit lazily.
+                        self.cancel_in_progress_drawing();
+                        return events;
+                    }
+                    None => {
+                        let active = self.active;
+                        let c = self.canvas_mut(active);
+                        if !c.selected.is_empty() {
+                            c.selected.clear();
+                            self.dirty = true;
+                            events.push(EngineEvent::DocumentChanged { canvas: active });
+                        }
+                        return events;
+                    }
+                }
+            }
+            PointerButton::Left => {}
+        }
+
+        // Left button.
+        self.ensure_text_edit_finished(&mut events);
+        let clicks = self.click_count(PointerButton::Left, screen, now_ms);
+        let canvas = self.active;
+        let cpt = self.screen_to_canvas(screen);
+        let tool = self.effective_tool();
+        let z = self.zoom();
+
+        // A new gesture while one is active is unusual (e.g. second button); cancel stale ones.
+        // The multi-click Freeform tool is the exception: each click adds a vertex.
+        let continuing_freeform =
+            matches!(self.gesture, Some(Gesture::Freeform(_))) && tool == ToolKind::Freeform;
+        if self.gesture.is_some() && !continuing_freeform {
+            self.cancel_in_progress_drawing();
+        }
+
+        match tool {
+            ToolKind::Text => {
+                // Click inside existing text / sticky edits it; otherwise create new text.
+                let hit = self.object_at_canvas(canvas, cpt, 6.0 / z);
+                if let Some(idx) = hit {
+                    if let ObjectGeometry::Text(_) | ObjectGeometry::Sticky(_) =
+                        self.canvas(canvas).objects[idx].geometry
+                    {
+                        let id = self.canvas(canvas).objects[idx].id;
+                        self.begin_edit_existing(canvas, id, now_ms, &mut events);
+                        return events;
+                    }
+                }
+                self.begin_new_text(canvas, cpt, now_ms, &mut events);
+                return events;
+            }
+            ToolKind::Select => {
+                // Handles of current single selection first.
+                if self.active_canvas().selected.len() == 1 {
+                    let sel_id = self.active_canvas().selected[0];
+                    if let Some(obj) = self.active_canvas().find(sel_id).cloned() {
+                        let editing_this = matches!(&self.text_edit, Some(e) if matches!(e.target, EditTarget::Text{id}|EditTarget::Sticky{id} if id == sel_id));
+                        if !editing_this {
+                            if let Some(handle) = self.handle_hit_test(&obj, cpt) {
+                                let before = self.canvas(canvas).objects.clone();
+                                let sel_idx = self
+                                    .canvas(canvas)
+                                    .objects
+                                    .iter()
+                                    .position(|o| o.id == sel_id)
+                                    .unwrap_or(0);
+                                if handle == Handle::Rotate {
+                                    let pivot = obj.pivot();
+                                    let start_angle =
+                                        (cpt.y - pivot.y).atan2(cpt.x - pivot.x).to_degrees();
+                                    self.gesture = Some(Gesture::Rotate(RotateG {
+                                        canvas,
+                                        index: sel_idx,
+                                        obj_start: obj,
+                                        pivot,
+                                        start_angle,
+                                        before: Some(before),
+                                    }));
+                                } else {
+                                    let b = obj.local_bounds();
+                                    let anchor_local = resize_anchor_local(b, handle);
+                                    let anchor_world = obj.local_to_world(anchor_local);
+                                    let pivot_start = b.center();
+                                    let rotation = obj.rotation;
+                                    self.gesture = Some(Gesture::Resize(ResizeG {
+                                        canvas,
+                                        handle,
+                                        index: sel_idx,
+                                        obj_start: obj,
+                                        anchor_local,
+                                        anchor_world,
+                                        pivot_start,
+                                        rotation,
+                                        before: Some(before),
+                                    }));
+                                }
+                                return events;
+                            }
+                        }
+                    }
+                }
+
+                // Object under cursor.
+                let hit_idx = self.object_at_canvas(canvas, cpt, 6.0 / z);
+                if let Some(idx) = hit_idx {
+                    let obj = self.canvas(canvas).objects[idx].clone();
+                    if clicks == 2
+                        && matches!(
+                            obj.geometry,
+                            ObjectGeometry::Text(_) | ObjectGeometry::Sticky(_)
+                        )
+                    {
+                        self.begin_edit_existing(canvas, obj.id, now_ms, &mut events);
+                        return events;
+                    }
+                    if mods.shift {
+                        let c = self.canvas_mut(canvas);
+                        if c.selected.contains(&obj.id) {
+                            c.selected.retain(|id| *id != obj.id);
+                        } else {
+                            c.selected.push(obj.id);
+                        }
+                    } else {
+                        let c = self.canvas_mut(canvas);
+                        if !c.selected.contains(&obj.id) {
+                            c.selected = vec![obj.id];
+                        }
+                    }
+                    // Start moving the whole selection.
+                    let originals = self.selected_objects();
+                    let moving_ids: std::collections::HashSet<u64> =
+                        originals.iter().map(|o| o.id).collect();
+                    let index: HashMap<u64, usize> = self
+                        .canvas(canvas)
+                        .objects
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, o)| moving_ids.contains(&o.id))
+                        .map(|(i, o)| (o.id, i))
+                        .collect();
+                    let before = self.canvas(canvas).objects.clone();
+                    self.gesture = Some(Gesture::Move(MoveG {
+                        canvas,
+                        start: cpt,
+                        originals,
+                        index,
+                        last: Point::new(0.0, 0.0),
+                        before: Some(before),
+                        dirty: false,
+                    }));
+                    self.dirty = true;
+                    events.push(EngineEvent::DocumentChanged { canvas });
+                    return events;
+                }
+
+                // Empty space: marquee selection (clears selection unless Shift is held).
+                let previous = self.active_canvas().selected.clone();
+                if !mods.shift {
+                    self.canvas_mut(canvas).selected.clear();
+                }
+                self.gesture = Some(Gesture::Marquee(MarqueeG {
+                    canvas,
+                    start: cpt,
+                    current: cpt,
+                    additive: mods.shift,
+                    previous,
+                }));
+                self.dirty = true;
+                events.push(EngineEvent::DocumentChanged { canvas });
+                return events;
+            }
+            ToolKind::ColorPicker => {
+                let rgb_opt = access.pick_color(screen);
+                if let Some(rgb) = rgb_opt {
+                    self.params.color = rgb;
+                    self.remember_color(rgb);
+                    events.push(EngineEvent::Toast(format!("Picked {}", rgb_to_hex(rgb))));
+                } else {
+                    events.push(EngineEvent::Toast(
+                        "Could not read the screen colour here".into(),
+                    ));
+                }
+                // Return to the tool used before the picker.
+                let back = self.tool_before_utility.take().unwrap_or(ToolKind::Pen);
+                if back != self.params.tool {
+                    events.extend(self.on_tool_changed(back));
+                    self.params.tool = back;
+                }
+                self.dirty = true;
+                events.push(EngineEvent::ParamsChanged(Box::new(self.params.clone())));
+                return events;
+            }
+            _ => {}
+        }
+
+        if self.params.tool == ToolKind::Laser {
+            // Laser emits points on hover; clicking just places a fresh point.
+            let cpt2 = cpt;
+            self.laser.push(LaserPoint {
+                x: cpt2.x,
+                y: cpt2.y,
+                time_ms: now_ms,
+            });
+            self.dirty = true;
+            return events;
+        }
+
+        // Tool-specific gesture start.
+        if let Some(fh) = self.params.tool.freehand() {
+            let speed_sensitive = fh == FreehandKind::Brush && self.params.speed_sensitive;
+            let mut smoother = StrokeSmoother::new(
+                self.params.smoothing,
+                speed_sensitive,
+                // `min_point_distance` is expressed in physical screen pixels;
+                // canvas coordinates are zoom times smaller/larger.
+                self.params.min_point_distance / z,
+                self.params.size,
+            );
+            smoother.set_pressure_factor(self.pen_width_factor());
+            smoother.add_sample(cpt.x, cpt.y, now_ms);
+            let tip = self.params.tip.resolve(fh);
+            let seed = self.next_seed();
+            let meta = FreehandMeta {
+                canvas,
+                kind: fh,
+                color: self.params.color,
+                opacity: self.params.opacity,
+                width: self.params.size,
+                tip,
+                speed_sensitive,
+                seed,
+            };
+            self.preview = Some(make_stroke_object(
+                0,
+                meta.kind,
+                smoother.points().to_vec(),
+                meta.color,
+                meta.opacity,
+                meta.width,
+                meta.tip,
+                meta.speed_sensitive,
+                meta.seed,
+            ));
+            self.gesture = Some(Gesture::Freehand(FreehandG {
+                meta,
+                smoother,
+                last_significant_move_ms: now_ms,
+                last_significant_pos: Point::new(cpt.x, cpt.y),
+                recognized_preview: None,
+            }));
+            self.dirty = true;
+            return events;
+        }
+
+        if self.params.tool == ToolKind::Eraser {
+            let before = self.canvas(canvas).objects.clone();
+            let mut g = EraseG {
+                canvas,
+                before: Some(before),
+                removed_any: false,
+            };
+            self.erase_at(cpt, &mut g);
+            let removed = g.removed_any;
+            self.gesture = Some(Gesture::Erase(g));
+            self.dirty = true;
+            if removed {
+                events.push(EngineEvent::DocumentChanged { canvas });
+            }
+            return events;
+        }
+
+        if let Some(kind) = self.params.tool.shape_kind() {
+            if kind == ShapeKind::Freeform {
+                let style = ShapeStyle {
+                    kind,
+                    color: self.params.color,
+                    opacity: self.params.opacity,
+                    width: self.params.size,
+                    fill: None,
+                    corner_radius: 0.0,
+                };
+                // Continue an existing polygon: each click adds a vertex, a double
+                // click finishes it (without duplicating the last vertex).
+                if matches!(self.gesture, Some(Gesture::Freeform(_))) {
+                    let Some(Gesture::Freeform(mut g)) = self.gesture.take() else {
+                        unreachable!()
+                    };
+                    if clicks == 2 {
+                        g.hover = cpt;
+                        self.gesture = Some(Gesture::Freeform(g));
+                        return self.finish_freeform();
+                    }
+                    if g.points
+                        .last()
+                        .map(|p| p.distance(cpt) > 3.0 / z)
+                        .unwrap_or(true)
+                        && g.points.len() < MAX_FREEFORM_POINTS
+                    {
+                        g.points.push(cpt);
+                    }
+                    g.hover = cpt;
+                    self.gesture = Some(Gesture::Freeform(g));
+                    self.update_freeform_preview();
+                    self.dirty = true;
+                    return events;
+                }
+                self.gesture = Some(Gesture::Freeform(FreeformG {
+                    canvas,
+                    points: vec![cpt],
+                    hover: cpt,
+                    style,
+                }));
+                self.update_freeform_preview();
+                self.dirty = true;
+                return events;
+            }
+            let fill = if kind.is_closed() && self.params.fill_enabled {
+                Some(self.params.fill_color)
+            } else {
+                None
+            };
+            let style = ShapeStyle {
+                kind,
+                color: self.params.color,
+                opacity: self.params.opacity,
+                width: self.params.size,
+                fill,
+                corner_radius: self.params.corner_radius,
+            };
+            let sides = self.params.polygon_sides;
+            self.gesture = Some(Gesture::Shape(ShapeG {
+                canvas,
+                style,
+                start: cpt,
+                current: cpt,
+                polygon_sides: sides,
+                mods,
+            }));
+            self.preview = None;
+            self.dirty = true;
+            return events;
+        }
+
+        match self.params.tool {
+            ToolKind::StickyNote => {
+                // Clicking an existing note edits it; dragging creates a new note.
+                let hit_idx = self.object_at_canvas(canvas, cpt, 4.0 / z);
+                if let Some(idx) = hit_idx {
+                    let obj = self.canvas(canvas).objects[idx].clone();
+                    if let ObjectGeometry::Sticky(s) = &obj.geometry {
+                        if s.rect.contains(cpt) {
+                            self.begin_edit_existing(canvas, obj.id, now_ms, &mut events);
+                            return events;
+                        }
+                    }
+                }
+                self.gesture = Some(Gesture::Sticky(StickyG {
+                    canvas,
+                    start: cpt,
+                    current: cpt,
+                    color: self.params.color,
+                    opacity: self.params.opacity,
+                    text_size: 16.0,
+                }));
+                self.dirty = true;
+            }
+            ToolKind::NumberedMarker => {
+                let radius = (self.params.size * 2.4 + 6.0).clamp(14.0, 72.0);
+                let opacity = self.params.opacity;
+                let color = self.params.color;
+                let c = self.canvas_mut(canvas);
+                if !c.has_object_capacity(1) {
+                    events.push(full_canvas_toast());
+                    return events;
+                }
+                if c.next_marker >= MAX_MARKER_COUNTER {
+                    events.push(EngineEvent::Toast(
+                        "Marker number limit reached on this canvas".into(),
+                    ));
+                    return events;
+                }
+                let label = c.next_marker.max(1).to_string();
+                c.next_marker = c.next_marker.max(1).saturating_add(1);
+                let id = c.alloc_id();
+                let obj = Object::new(
+                    id,
+                    ObjectGeometry::Marker(MarkerData {
+                        center: cpt,
+                        radius,
+                        label,
+                    }),
+                    color,
+                    opacity,
+                );
+                let before = c.objects.clone();
+                c.objects.push(obj);
+                c.record_before(before);
+                c.selected.clear();
+                self.dirty = true;
+                events.push(EngineEvent::DocumentChanged { canvas });
+                self.remember_color(color);
+            }
+            ToolKind::Spotlight => {
+                self.gesture = Some(Gesture::Spotlight(SpotlightG {
+                    canvas,
+                    start: cpt,
+                    current: cpt,
+                    opacity: self.params.opacity,
+                    default_radius: (self.params.size * 12.0).clamp(60.0, 220.0),
+                }));
+                self.dirty = true;
+            }
+            ToolKind::Ruler => {
+                self.gesture = Some(Gesture::Ruler(RulerG {
+                    canvas,
+                    start: cpt,
+                    current: cpt,
+                    color: self.params.color,
+                    opacity: self.params.opacity,
+                }));
+                self.dirty = true;
+            }
+            ToolKind::Screenshot => {
+                self.gesture = Some(Gesture::Screenshot(ScreenshotG {
+                    start: cpt,
+                    current: cpt,
+                }));
+                self.dirty = true;
+            }
+            _ => {}
+        }
+        events
+    }
+
+    fn erase_at(&mut self, cpt: Point, g: &mut EraseG) {
+        let canvas = g.canvas;
+        let radius = self.eraser_radius_canvas();
+        let ruler_tolerance = RULER_GRAB_TOLERANCE / self.zoom();
+        let hits: Vec<u64> = {
+            let c = self.canvas(canvas);
+            c.objects
+                .iter()
+                .rev()
+                .filter(|o| o.hit_test_scaled(cpt, radius, ruler_tolerance))
+                .map(|o| o.id)
+                .collect()
+        };
+        if hits.is_empty() {
+            return;
+        }
+        if let Some(before) = g.before.take() {
+            self.canvas_mut(canvas).record_before(before);
+        }
+        g.removed_any = true;
+        let c = self.canvas_mut(canvas);
+        c.objects.retain(|o| !hits.contains(&o.id));
+        c.selected.retain(|id| !hits.contains(id));
+        c.touch_revision();
+        self.dirty = true;
+    }
+
+    fn update_freeform_preview(&mut self) {
+        let Some(Gesture::Freeform(g)) = &self.gesture else {
+            return;
+        };
+        if g.points.is_empty() {
+            self.preview = None;
+            return;
+        }
+        let mut pts = g.points.clone();
+        // Rubber-band to the hover point.
+        if pts
+            .last()
+            .map(|p| p.distance(g.hover) > 1.0)
+            .unwrap_or(false)
+        {
+            pts.push(g.hover);
+        }
+        let obj = Object::new(
+            0,
+            ObjectGeometry::Shape(ShapeData {
+                kind: ShapeKind::Freeform,
+                geometry: ShapeGeometry::Freeform(pts),
+                width: g.style.width,
+                fill: None,
+                corner_radius: 0.0,
+            }),
+            g.style.color,
+            g.style.opacity,
+        );
+        self.preview = Some(obj);
+    }
+
+    fn cancel_in_progress_drawing(&mut self) {
+        match self.gesture {
+            Some(Gesture::Freehand(_))
+            | Some(Gesture::Shape(_))
+            | Some(Gesture::Sticky(_))
+            | Some(Gesture::Spotlight(_))
+            | Some(Gesture::Ruler(_))
+            | Some(Gesture::Screenshot(_)) => {
+                self.gesture = None;
+                self.preview = None;
+                self.dirty = true;
+            }
+            Some(Gesture::Marquee(_)) | Some(Gesture::Freeform(_)) | Some(Gesture::Erase(_)) => {
+                self.cancel_gesture();
+            }
+            Some(Gesture::Move(_))
+            | Some(Gesture::Resize(_))
+            | Some(Gesture::Rotate(_))
+            | Some(Gesture::Pan(_))
+            | None => {
+                // Transforms keep their applied state (history was recorded lazily).
+                self.gesture = None;
+                self.preview = None;
+                self.dirty = true;
+            }
+        }
+    }
+
+    fn cancel_gesture(&mut self) {
+        self.gesture = None;
+        self.preview = None;
+        self.dirty = true;
+    }
+
+    /// Gracefully finish whatever gesture is in flight when the overlay is
+    /// dismissed or the tool changes (valid drawings are kept).
+    fn finish_gesture_gracefully(&mut self, access: &dyn ScreenAccess) -> Vec<EngineEvent> {
+        let mut events = Vec::new();
+        let Some(g) = self.gesture.take() else {
+            self.preview = None;
+            return events;
+        };
+        match g {
+            Gesture::Freehand(fh) => {
+                let meta = fh.meta;
+                let points = fh.smoother.finish();
+                events.extend(self.commit_freehand_points(meta, points));
+            }
+            Gesture::Shape(sg) => {
+                events.extend(self.commit_shape(&sg));
+            }
+            Gesture::Sticky(sg) => {
+                events.extend(self.commit_sticky(sg, None));
+            }
+            Gesture::Spotlight(sg) => {
+                events.extend(self.commit_spotlight(&sg));
+            }
+            Gesture::Ruler(rg) => {
+                events.extend(self.commit_ruler(&rg));
+            }
+            Gesture::Screenshot(_)
+            | Gesture::Marquee(_)
+            | Gesture::Freeform(_)
+            | Gesture::Erase(_)
+            | Gesture::Pan(_) => {
+                let _ = access;
+            }
+            Gesture::Move(m) => {
+                if m.dirty {
+                    events.push(EngineEvent::DocumentChanged { canvas: m.canvas });
+                }
+            }
+            Gesture::Resize(r) => {
+                if r.before.is_none() {
+                    events.push(EngineEvent::DocumentChanged { canvas: r.canvas });
+                }
+            }
+            Gesture::Rotate(r) => {
+                if r.before.is_none() {
+                    events.push(EngineEvent::DocumentChanged { canvas: r.canvas });
+                }
+            }
+        }
+        self.preview = None;
+        self.dirty = true;
+        events
+    }
+
+    fn commit_freehand_points(
+        &mut self,
+        meta: FreehandMeta,
+        points: Vec<StrokePoint>,
+    ) -> Vec<EngineEvent> {
+        self.preview = None;
+        if points.is_empty() {
+            return Vec::new();
+        }
+        let canvas = meta.canvas;
+        if !self.canvas(canvas).has_object_capacity(1) {
+            return vec![full_canvas_toast()];
+        }
+        if canvas_points_used(self.canvas(canvas)).saturating_add(points.len()) > MAX_CANVAS_POINTS
+        {
+            return vec![EngineEvent::Toast(format!(
+                "Too many stroke points on this canvas (limit {MAX_CANVAS_POINTS}): erase or clear something first"
+            ))];
+        }
+        let mut obj = make_stroke_object(
+            0,
+            meta.kind,
+            points,
+            meta.color,
+            meta.opacity,
+            meta.width,
+            meta.tip,
+            meta.speed_sensitive,
+            meta.seed,
+        );
+        let c = self.canvas_mut(canvas);
+        obj.id = c.alloc_id();
+        let before = c.objects.clone();
+        c.objects.push(obj);
+        c.record_before(before);
+        c.selected.clear();
+        self.dirty = true;
+        vec![EngineEvent::DocumentChanged {
+            canvas: meta.canvas,
+        }]
+    }
+
+    fn commit_shape(&mut self, g: &ShapeG) -> Vec<EngineEvent> {
+        let zoom = self.zoom();
+        let (geom, min_len_ok) = build_shape_geometry(
+            &g.style.kind,
+            self.snap_to_grid(g.start),
+            self.snap_to_grid(g.current),
+            g.mods,
+            g.polygon_sides,
+            zoom,
+        );
+        if !min_len_ok {
+            self.preview = None;
+            return Vec::new();
+        }
+        let c = self.canvas_mut(g.canvas);
+        if !c.has_object_capacity(1) {
+            self.preview = None;
+            return vec![full_canvas_toast()];
+        }
+        let id = c.alloc_id();
+        let obj = Object::new(
+            id,
+            ObjectGeometry::Shape(ShapeData {
+                kind: g.style.kind,
+                geometry: geom,
+                width: g.style.width,
+                fill: g.style.fill,
+                corner_radius: g.style.corner_radius,
+            }),
+            g.style.color,
+            g.style.opacity,
+        );
+        let before = c.objects.clone();
+        c.objects.push(obj);
+        c.record_before(before);
+        c.selected.clear();
+        self.preview = None;
+        self.dirty = true;
+        vec![EngineEvent::DocumentChanged { canvas: g.canvas }]
+    }
+
+    fn commit_sticky(&mut self, g: StickyG, now_ms: Option<f64>) -> Vec<EngineEvent> {
+        let mut events = Vec::new();
+        let z = self.zoom();
+        // Minimum drag sizes are screen intentions (30×24 px on screen).
+        let rect_pts = Rect::from_points(g.start, g.current);
+        let rect = if rect_pts.w < 30.0 / z || rect_pts.h < 24.0 / z {
+            Rect::from_xywh(g.start.x, g.start.y, 232.0, 148.0)
+        } else {
+            Rect {
+                x: rect_pts.x,
+                y: rect_pts.y,
+                w: rect_pts.w.max(120.0),
+                h: rect_pts.h.max(80.0),
+            }
+        };
+        let c = self.canvas_mut(g.canvas);
+        if !c.has_object_capacity(1) {
+            self.preview = None;
+            return vec![full_canvas_toast()];
+        }
+        let id = c.alloc_id();
+        let before = c.objects.clone();
+        let sd = StickyData {
+            rect,
+            text: String::new(),
+            text_size: g.text_size,
+        };
+        // Ensure minimum height for the padded first line.
+        let mut sd = sd;
+        let min_h = 14.0 * 0.85 + 16.0 * 1.34 + 14.0;
+        if sd.rect.h < min_h {
+            sd.rect.h = min_h;
+        }
+        let obj = Object::new(id, ObjectGeometry::Sticky(sd), g.color, g.opacity);
+        c.objects.push(obj);
+        c.selected.clear();
+        self.preview = None;
+        if let Some(now) = now_ms {
+            self.begin_new_sticky_edit(g.canvas, id, before, now, &mut events);
+        } else {
+            self.canvas_mut(g.canvas).record_before(before);
+            events.push(EngineEvent::DocumentChanged { canvas: g.canvas });
+        }
+        self.dirty = true;
+        events
+    }
+
+    fn commit_spotlight(&mut self, g: &SpotlightG) -> Vec<EngineEvent> {
+        let z = self.zoom();
+        let pts = Rect::from_points(g.start, g.current);
+        let hole = if pts.w < 8.0 / z || pts.h < 8.0 / z {
+            let r = g.default_radius;
+            Rect::from_xywh(g.start.x - r, g.start.y - r, r * 2.0, r * 2.0)
+        } else {
+            pts
+        };
+        let c = self.canvas_mut(g.canvas);
+        if !c.has_object_capacity(1) {
+            self.preview = None;
+            return vec![full_canvas_toast()];
+        }
+        let id = c.alloc_id();
+        let obj = Object::new(
+            id,
+            ObjectGeometry::Spotlight(SpotlightData { hole }),
+            [0, 0, 0],
+            g.opacity.max(0.35),
+        );
+        let before = c.objects.clone();
+        c.objects.push(obj);
+        c.record_before(before);
+        c.selected.clear();
+        self.preview = None;
+        self.dirty = true;
+        vec![EngineEvent::DocumentChanged { canvas: g.canvas }]
+    }
+
+    fn commit_ruler(&mut self, g: &RulerG) -> Vec<EngineEvent> {
+        if g.start.distance(g.current) < 4.0 / self.zoom() {
+            self.preview = None;
+            return Vec::new();
+        }
+        let c = self.canvas_mut(g.canvas);
+        if !c.has_object_capacity(1) {
+            self.preview = None;
+            return vec![full_canvas_toast()];
+        }
+        let id = c.alloc_id();
+        let obj = Object::new(
+            id,
+            ObjectGeometry::Ruler(RulerData {
+                start: g.start,
+                end: g.current,
+            }),
+            g.color,
+            g.opacity,
+        );
+        let before = c.objects.clone();
+        c.objects.push(obj);
+        c.record_before(before);
+        c.selected.clear();
+        self.preview = None;
+        self.dirty = true;
+        vec![EngineEvent::DocumentChanged { canvas: g.canvas }]
+    }
+
+    fn finish_freeform(&mut self) -> Vec<EngineEvent> {
+        if !matches!(self.gesture, Some(Gesture::Freeform(_))) {
+            return Vec::new();
+        }
+        let Some(Gesture::Freeform(g)) = self.gesture.take() else {
+            return Vec::new();
+        };
+        self.preview = None;
+        self.dirty = true;
+        if g.points.len() < 3 {
+            return Vec::new();
+        }
+        let fill = if self.params.fill_enabled {
+            Some(self.params.fill_color)
+        } else {
+            None
+        };
+        let c = self.canvas_mut(g.canvas);
+        if !c.has_object_capacity(1) {
+            return vec![full_canvas_toast()];
+        }
+        if canvas_points_used(c).saturating_add(g.points.len()) > MAX_CANVAS_POINTS {
+            return vec![EngineEvent::Toast(format!(
+                "Too many stroke points on this canvas (limit {MAX_CANVAS_POINTS})"
+            ))];
+        }
+        let id = c.alloc_id();
+        let obj = Object::new(
+            id,
+            ObjectGeometry::Shape(ShapeData {
+                kind: ShapeKind::Freeform,
+                geometry: ShapeGeometry::Freeform(g.points),
+                width: g.style.width,
+                fill,
+                corner_radius: 0.0,
+            }),
+            g.style.color,
+            g.style.opacity,
+        );
+        let before = c.objects.clone();
+        c.objects.push(obj);
+        c.record_before(before);
+        c.selected.clear();
+        vec![EngineEvent::DocumentChanged { canvas: g.canvas }]
+    }
+
+    pub fn pointer_move(&mut self, screen: Point, mods: Mods, now_ms: f64) -> Vec<EngineEvent> {
+        // Always update hover info for eraser ring / laser.
+        self.hover_screen = Some(screen);
+        let cpt = self.screen_to_canvas(screen);
+        self.hover_canvas = Some(cpt);
+        let tool = self.effective_tool();
+        if tool == ToolKind::Laser && self.text_edit.is_none() {
+            self.laser.push(LaserPoint {
+                x: cpt.x,
+                y: cpt.y,
+                time_ms: now_ms,
+            });
+            self.trim_laser(now_ms);
+            self.dirty = true;
+            return Vec::new();
+        }
+        if tool == ToolKind::Eraser {
+            self.dirty = true;
+        }
+
+        let Some(mut gesture) = self.gesture.take() else {
+            return Vec::new();
+        };
+        match &mut gesture {
+            Gesture::Freehand(g) => {
+                g.smoother.set_pressure_factor(self.pen_width_factor());
+                let moved = g.smoother.add_sample(cpt.x, cpt.y, now_ms);
+                let hold_ms = self.params.auto_shape_hold_ms as f64;
+                let hold_enabled = self.params.auto_shape_enabled && hold_ms > 0.0;
+                let dist_from_last = {
+                    let dx = cpt.x - g.last_significant_pos.x;
+                    let dy = cpt.y - g.last_significant_pos.y;
+                    (dx * dx + dy * dy).sqrt()
+                };
+                if dist_from_last > 3.5 / self.zoom() {
+                    g.last_significant_move_ms = now_ms;
+                    g.last_significant_pos = Point::new(cpt.x, cpt.y);
+                    // User moved again: cancel recognized preview and continue freehand.
+                    if g.recognized_preview.is_some() {
+                        g.recognized_preview = None;
+                    }
+                }
+                let held_long_enough =
+                    hold_enabled && (now_ms - g.last_significant_move_ms) >= hold_ms;
+                if held_long_enough && g.recognized_preview.is_none() {
+                    let pts = g.smoother.points().to_vec();
+                    if let Some(obj) = recognize_freehand(&pts, &g.meta) {
+                        g.recognized_preview = Some(obj.clone());
+                        self.preview = Some(obj);
+                        self.dirty = true;
+                        // No toast spam here; visual preview is the indicator.
+                    }
+                } else if g.recognized_preview.is_some() {
+                    // Keep recognized preview while holding still.
+                    if moved {
+                        // small movement but still considered hold; do nothing
+                    }
+                } else if moved {
+                    let pts = g.smoother.points();
+                    let m = g.meta;
+                    let want_opacity = m.opacity.clamp(0.02, 1.0);
+                    // Extend the existing preview stroke in place instead of
+                    // cloning the whole in-progress point list on every mouse
+                    // sample (O(n^2) allocation over a long stroke).
+                    let mut extended = false;
+                    if let Some(prev) = self.preview.as_mut() {
+                        if prev.id == 0
+                            && prev.color == m.color
+                            && prev.opacity == want_opacity
+                            && prev.rotation == 0.0
+                        {
+                            if let ObjectGeometry::Stroke(sd) = &mut prev.geometry {
+                                if sd.kind == m.kind
+                                    && sd.width == m.width
+                                    && sd.tip == m.tip
+                                    && sd.speed_sensitive == m.speed_sensitive
+                                    && sd.seed == m.seed
+                                    && sd.points.len() <= pts.len()
+                                {
+                                    if sd.points.len() < pts.len() {
+                                        sd.points.extend_from_slice(&pts[sd.points.len()..]);
+                                    }
+                                    extended = true;
+                                }
+                            }
+                        }
+                    }
+                    if !extended {
+                        self.preview = Some(make_stroke_object(
+                            0,
+                            m.kind,
+                            pts.to_vec(),
+                            m.color,
+                            m.opacity,
+                            m.width,
+                            m.tip,
+                            m.speed_sensitive,
+                            m.seed,
+                        ));
+                    }
+                    self.dirty = true;
+                }
+            }
+            Gesture::Shape(g) => {
+                g.current = cpt;
+                g.mods = mods;
+                let (geom, _) = build_shape_geometry(
+                    &g.style.kind,
+                    self.snap_to_grid(g.start),
+                    self.snap_to_grid(cpt),
+                    mods,
+                    g.polygon_sides,
+                    self.zoom(),
+                );
+                self.preview = Some(Object::new(
+                    0,
+                    ObjectGeometry::Shape(ShapeData {
+                        kind: g.style.kind,
+                        geometry: geom,
+                        width: g.style.width,
+                        fill: g.style.fill,
+                        corner_radius: g.style.corner_radius,
+                    }),
+                    g.style.color,
+                    g.style.opacity,
+                ));
+                self.dirty = true;
+            }
+            Gesture::Move(g) => {
+                let mut dx = cpt.x - g.start.x;
+                let mut dy = cpt.y - g.start.y;
+                if mods.shift {
+                    if dx.abs() >= dy.abs() {
+                        dy = 0.0;
+                    } else {
+                        dx = 0.0;
+                    }
+                }
+                let ddx = dx - g.last.x;
+                let ddy = dy - g.last.y;
+                if ddx != 0.0 || ddy != 0.0 {
+                    if !g.dirty {
+                        if let Some(before) = g.before.take() {
+                            self.canvas_mut(g.canvas).record_before(before);
+                        }
+                        g.dirty = true;
+                    }
+                    g.last = Point::new(dx, dy);
+                    // Translate the selected slots in place: no per-move object
+                    // clones and no linear id search through the scene.
+                    let c = self.canvas_mut(g.canvas);
+                    for o in &g.originals {
+                        if let Some(&idx) = g.index.get(&o.id) {
+                            if let Some(slot) = c.objects.get_mut(idx) {
+                                if slot.id == o.id {
+                                    slot.translate(ddx, ddy);
+                                }
+                            }
+                        }
+                    }
+                    c.touch_revision();
+                    self.dirty = true;
+                }
+            }
+            Gesture::Resize(g) => {
+                let zoom = self.active_canvas().view.zoom.max(0.01);
+                if let Some((obj, changed)) = compute_resize(g, cpt, mods, zoom, &self.fonts) {
+                    if changed {
+                        if let Some(before) = g.before.take() {
+                            self.canvas_mut(g.canvas).record_before(before);
+                        }
+                        let c = self.canvas_mut(g.canvas);
+                        if let Some(slot) = c.objects.get_mut(g.index) {
+                            if slot.id == obj.id {
+                                *slot = obj;
+                            }
+                        }
+                        c.touch_revision();
+                        self.dirty = true;
+                    }
+                }
+            }
+            Gesture::Rotate(g) => {
+                let angle = (cpt.y - g.pivot.y).atan2(cpt.x - g.pivot.x).to_degrees();
+                let mut new_rot = normalize_angle(g.obj_start.rotation + (angle - g.start_angle));
+                if mods.shift {
+                    new_rot = normalize_angle((new_rot / 15.0).round() * 15.0);
+                }
+                if (new_rot - g.obj_start.rotation).abs() > 1e-4 {
+                    if let Some(before) = g.before.take() {
+                        self.canvas_mut(g.canvas).record_before(before);
+                    }
+                    let c = self.canvas_mut(g.canvas);
+                    if let Some(slot) = c.objects.get_mut(g.index) {
+                        if slot.id == g.obj_start.id {
+                            slot.rotation = new_rot;
+                        }
+                    }
+                    c.touch_revision();
+                    self.dirty = true;
+                }
+            }
+            Gesture::Marquee(g) => {
+                g.current = cpt;
+                self.dirty = true;
+            }
+            Gesture::Pan(g) => {
+                let dx = screen.x - g.start_screen.x;
+                let dy = screen.y - g.start_screen.y;
+                let offset = g.start_offset.add(dx, dy);
+                let canvas = g.canvas;
+                self.canvas_mut(canvas).view.offset = offset;
+                self.dirty = true;
+            }
+            Gesture::Erase(g) => {
+                let mut g2 = EraseG {
+                    canvas: g.canvas,
+                    before: g.before.take(),
+                    removed_any: g.removed_any,
+                };
+                self.erase_at(cpt, &mut g2);
+                *g = g2;
+            }
+            Gesture::Sticky(g) => {
+                g.current = cpt;
+                let r = Rect::from_points(g.start, cpt);
+                let z = self.zoom();
+                if r.w >= 10.0 / z && r.h >= 10.0 / z {
+                    self.preview = Some(Object::new(
+                        0,
+                        ObjectGeometry::Sticky(StickyData {
+                            rect: r,
+                            text: String::new(),
+                            text_size: g.text_size,
+                        }),
+                        g.color,
+                        g.opacity,
+                    ));
+                } else {
+                    self.preview = None;
+                }
+                self.dirty = true;
+            }
+            Gesture::Spotlight(g) => {
+                g.current = cpt;
+                let r = Rect::from_points(g.start, cpt);
+                let z = self.zoom();
+                let hole = if r.w < 4.0 / z || r.h < 4.0 / z {
+                    let rad = g.default_radius;
+                    Rect::from_xywh(g.start.x - rad, g.start.y - rad, rad * 2.0, rad * 2.0)
+                } else {
+                    r
+                };
+                self.preview = Some(Object::new(
+                    0,
+                    ObjectGeometry::Spotlight(SpotlightData { hole }),
+                    [0, 0, 0],
+                    g.opacity.max(0.35),
+                ));
+                self.dirty = true;
+            }
+            Gesture::Ruler(g) => {
+                g.current = cpt;
+                self.preview = Some(Object::new(
+                    0,
+                    ObjectGeometry::Ruler(RulerData {
+                        start: g.start,
+                        end: cpt,
+                    }),
+                    g.color,
+                    g.opacity,
+                ));
+                self.dirty = true;
+            }
+            Gesture::Freeform(g) => {
+                g.hover = cpt;
+                self.update_freeform_preview();
+                self.dirty = true;
+            }
+            Gesture::Screenshot(g) => {
+                g.current = cpt;
+                self.dirty = true;
+            }
+        }
+        self.gesture = Some(gesture);
+        Vec::new()
+    }
+
+    pub fn pointer_up(
+        &mut self,
+        button: PointerButton,
+        screen: Point,
+        mods: Mods,
+        now_ms: f64,
+        access: &dyn ScreenAccess,
+    ) -> Vec<EngineEvent> {
+        let mut events = Vec::new();
+        if button == PointerButton::Middle {
+            if matches!(self.gesture, Some(Gesture::Pan(_))) {
+                self.gesture = None;
+            }
+            return events;
+        }
+        if button != PointerButton::Left {
+            return events;
+        }
+        let cpt = self.screen_to_canvas(screen);
+        let Some(gesture) = self.gesture.take() else {
+            return events;
+        };
+        match gesture {
+            Gesture::Freehand(g) => {
+                let mut g = g;
+                g.smoother.set_pressure_factor(self.pen_width_factor());
+                g.smoother.add_sample(cpt.x, cpt.y, now_ms);
+                let hold_ms = self.params.auto_shape_hold_ms as f64;
+                let hold_enabled = self.params.auto_shape_enabled && hold_ms > 0.0;
+                let z = self.zoom();
+                let dist_from_last = {
+                    let dx = cpt.x - g.last_significant_pos.x;
+                    let dy = cpt.y - g.last_significant_pos.y;
+                    (dx * dx + dy * dy).sqrt()
+                };
+                let held_long_enough = hold_enabled
+                    && dist_from_last <= 6.0 / z
+                    && (now_ms - g.last_significant_move_ms) >= hold_ms;
+
+                let tap_guard = self.params.tap_guard_enabled
+                    && g.smoother.is_accidental_tap(
+                        now_ms,
+                        self.params.tap_guard_distance / z,
+                        self.params.tap_guard_time_ms,
+                    );
+                if tap_guard {
+                    self.preview = None;
+                    self.dirty = true;
+                    return events;
+                }
+                let meta = g.meta;
+                let raw_points = g.smoother.finish();
+                let points = raw_points.clone();
+                self.preview = None;
+                self.dirty = true;
+
+                // Auto-shape: if user drew and then held still long enough, replace with a neat shape.
+                if held_long_enough {
+                    if let Some(mut obj) = g
+                        .recognized_preview
+                        .or_else(|| recognize_freehand(&raw_points, &meta))
+                    {
+                        let c = self.canvas_mut(meta.canvas);
+                        if !c.has_object_capacity(1) {
+                            return vec![full_canvas_toast()];
+                        }
+                        let id = c.alloc_id();
+                        obj.id = id;
+                        let before = c.objects.clone();
+                        c.objects.push(obj);
+                        c.record_before(before);
+                        c.selected.clear();
+                        c.selected.push(id);
+                        self.dirty = true;
+                        events.push(EngineEvent::DocumentChanged {
+                            canvas: meta.canvas,
+                        });
+                        events.push(EngineEvent::Toast("Shape aligned automatically".into()));
+                        return events;
+                    }
+                }
+                events.extend(self.commit_freehand_points(meta, points));
+            }
+            Gesture::Shape(g) => {
+                let mut g = g;
+                g.current = cpt;
+                events.extend(self.commit_shape(&g));
+            }
+            Gesture::Move(g) => {
+                if g.dirty {
+                    events.push(EngineEvent::DocumentChanged { canvas: g.canvas });
+                }
+            }
+            Gesture::Resize(g) => {
+                if g.before.is_none() {
+                    events.push(EngineEvent::DocumentChanged { canvas: g.canvas });
+                }
+            }
+            Gesture::Rotate(g) => {
+                if g.before.is_none() {
+                    events.push(EngineEvent::DocumentChanged { canvas: g.canvas });
+                }
+            }
+            Gesture::Pan(_) => {
+                // Panning does not change the scene.
+            }
+            Gesture::Marquee(g) => {
+                let rect = Rect::from_points(g.start, cpt);
+                let z = self.zoom();
+                let c = self.canvas_mut(g.canvas);
+                if rect.w >= 3.0 / z && rect.h >= 3.0 / z {
+                    let selected_in: Vec<u64> = c
+                        .objects
+                        .iter()
+                        .filter(|o| o.world_aabb().intersects(&rect))
+                        .map(|o| o.id)
+                        .collect();
+                    let mut sel = if g.additive {
+                        g.previous.clone()
+                    } else {
+                        Vec::new()
+                    };
+                    for id in selected_in {
+                        if !sel.contains(&id) {
+                            sel.push(id);
+                        }
+                    }
+                    c.selected = sel;
+                }
+                self.dirty = true;
+                events.push(EngineEvent::DocumentChanged { canvas: g.canvas });
+            }
+            Gesture::Erase(g) => {
+                self.hover_screen = Some(screen);
+                self.hover_canvas = Some(cpt);
+                self.dirty = true;
+                if g.removed_any {
+                    events.push(EngineEvent::DocumentChanged { canvas: g.canvas });
+                }
+            }
+            Gesture::Sticky(g) => {
+                let mut g = g;
+                g.current = cpt;
+                events.extend(self.commit_sticky(g, Some(now_ms)));
+            }
+            Gesture::Spotlight(g) => {
+                let mut g = g;
+                g.current = cpt;
+                events.extend(self.commit_spotlight(&g));
+            }
+            Gesture::Ruler(g) => {
+                let mut g = g;
+                g.current = cpt;
+                events.extend(self.commit_ruler(&g));
+            }
+            Gesture::Freeform(g) => {
+                // Handled on pointer_down (clicks); keep the gesture alive.
+                self.gesture = Some(Gesture::Freeform(g));
+            }
+            Gesture::Screenshot(g) => {
+                let rect = Rect::from_points(g.start, cpt);
+                let z = self.zoom();
+                if rect.w < 4.0 / z || rect.h < 4.0 / z {
+                    return events;
+                }
+                self.preview = None;
+                let screen_a = self.canvas_to_screen(Point::new(rect.x, rect.y));
+                let screen_b = self.canvas_to_screen(Point::new(rect.right(), rect.bottom()));
+                let screen_rect = Rect::from_points(screen_a, screen_b);
+                if let Some(capture) = access.capture_region(screen_rect) {
+                    events.push(EngineEvent::ScreenshotCaptured(Box::new(
+                        ScreenshotResult {
+                            region_canvas: rect,
+                            region_screen: screen_rect,
+                            capture,
+                        },
+                    )));
+                } else {
+                    events.push(EngineEvent::Toast(
+                        "Screenshot failed: the screen region could not be captured".into(),
+                    ));
+                }
+                // Return to previous tool.
+                let back = self.tool_before_utility.take().unwrap_or(ToolKind::Pen);
+                if back != self.params.tool {
+                    let mut ev2 = self.on_tool_changed(back);
+                    self.params.tool = back;
+                    ev2.push(EngineEvent::ParamsChanged(Box::new(self.params.clone())));
+                    events.extend(ev2);
+                }
+                self.dirty = true;
+            }
+        }
+        let _ = mods;
+        events
+    }
+
+    pub fn pointer_wheel(
+        &mut self,
+        screen: Point,
+        delta_y: f32,
+        delta_x: f32,
+        mods: Mods,
+    ) -> Vec<EngineEvent> {
+        if self.params.ctrl_wheel_zoom && mods.ctrl {
+            let steps = delta_y / 120.0;
+            let factor =
+                (1.0 + 0.12 * self.params.zoom_sensitivity.max(0.1) * steps).clamp(0.25, 4.0);
+            return self.zoom_at(screen, factor);
+        }
+        match self.params.wheel_mode {
+            WheelMode::PanZoom => {
+                let step = 0.65f32;
+                let (dx, dy) = if mods.shift && delta_x == 0.0 {
+                    (-delta_y * step, 0.0)
+                } else {
+                    (-delta_x * step, delta_y * step)
+                };
+                self.pan_by(dx, dy)
+            }
+            WheelMode::AdjustSize => {
+                let steps = delta_y / 120.0;
+                let factor = 1.0 + steps * 0.15;
+                let new_size = (self.params.size * factor.max(0.2)).clamp(0.5, 240.0);
+                self.set_size(new_size)
+            }
+            WheelMode::Ignore => Vec::new(),
+        }
+    }
+
+    pub fn pointer_cancel(&mut self) -> Vec<EngineEvent> {
+        // Capture lost (alt-tab, UAC prompt...). Commit valid drawings.
+        self.finish_gesture_gracefully(&NoScreen)
+    }
+
+    /// Handle Enter / Esc for multi-click tools (freeform).
+    pub fn key_command(&mut self, vk: u32) -> Vec<EngineEvent> {
+        if self.text_edit.is_some() {
+            return self.text_input_key(vk);
+        }
+        if let Some(Gesture::Freeform(_)) = self.gesture {
+            if vk == 0x0D || vk == 0x1B {
+                return self.finish_freeform();
+            }
+        }
+        Vec::new()
+    }
+
+    // -----------------------------------------------------------------------
+    // Rendering
+    // -----------------------------------------------------------------------
+
+    /// Render the active canvas into `pixmap`, which represents the screen
+    /// rectangle starting at `surface_origin_screen`. Returns `true` while an
+    /// animation (laser fade) needs further frames.
+    pub fn render_active(
+        &mut self,
+        pixmap: &mut tiny_skia::Pixmap,
+        surface_origin_screen: Point,
+        surface_size: (u32, u32),
+        opts: &RenderOptions,
+    ) -> bool {
+        // Legacy direct-caller contract: the caller may have pre-painted the
+        // backdrop into `pixmap`; preserve it as the base layer on base miss.
+        self.render_active_impl(
+            pixmap,
+            surface_origin_screen,
+            surface_size,
+            opts,
+            |_| {},
+            true,
+        )
+        .0
+    }
+
+    /// Like [`Self::render_active`], but invokes `on_cache_miss` only when the
+    /// cached backdrop+grid base layer actually needs repainting. Cache-hit
+    /// frames restore only the previous dynamic overlay rectangle from the
+    /// committed composite layer instead of copying the whole surface.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_active_with_miss_hook<F: FnOnce(&mut tiny_skia::Pixmap)>(
+        &mut self,
+        pixmap: &mut tiny_skia::Pixmap,
+        surface_origin_screen: Point,
+        surface_size: (u32, u32),
+        opts: &RenderOptions,
+        on_cache_miss: F,
+    ) -> bool {
+        self.render_active_impl(
+            pixmap,
+            surface_origin_screen,
+            surface_size,
+            opts,
+            on_cache_miss,
+            false,
+        )
+        .0
+    }
+
+    /// Full render entry used by the runtime: returns whether laser animation
+    /// still needs frames and the exact dirty rectangle presented this frame.
+    /// Backdrop/grid, committed objects and the dynamic overlay pass are kept
+    /// as separate cached layers keyed by a monotonic canvas revision.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_active_tracked<F: FnOnce(&mut tiny_skia::Pixmap)>(
+        &mut self,
+        pixmap: &mut tiny_skia::Pixmap,
+        surface_origin_screen: Point,
+        surface_size: (u32, u32),
+        opts: &RenderOptions,
+        on_cache_miss: F,
+    ) -> (bool, IntRect) {
+        self.render_active_impl(
+            pixmap,
+            surface_origin_screen,
+            surface_size,
+            opts,
+            on_cache_miss,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_active_impl<F: FnOnce(&mut tiny_skia::Pixmap)>(
+        &mut self,
+        pixmap: &mut tiny_skia::Pixmap,
+        surface_origin_screen: Point,
+        surface_size: (u32, u32),
+        opts: &RenderOptions,
+        on_cache_miss: F,
+        legacy_base: bool,
+    ) -> (bool, IntRect) {
+        let mut stats = RenderStats::default();
+        super::renderer::set_reduced_effects(self.reduce_effects);
+        let mut on_cache_miss = Some(on_cache_miss);
+        self.laser
+            .retain(|p| opts.now_ms - p.time_ms < LASER_LIFETIME_MS);
+        let preview = self.preview.take();
+        if preview
+            .as_ref()
+            .map_or(true, |p| !matches!(p.geometry, ObjectGeometry::Stroke(_)))
+        {
+            reset_preview_path_cache();
+        }
+        let mut cache = self.scene_cache.take();
+        let active = self.active;
+        let (view, origin, canvas_revision, canvas_kind_code) = {
+            let c = self.canvas(active);
+            (
+                c.view,
+                match active {
+                    CanvasKind::Desktop => Point::new(0.0, 0.0),
+                    CanvasKind::Panel => Point::new(self.panel_rect.x, self.panel_rect.y),
+                },
+                c.revision,
+                match active {
+                    CanvasKind::Desktop => 0u32,
+                    CanvasKind::Panel => 1u32,
+                },
+            )
+        };
+        let tx = origin.x + view.offset.x - surface_origin_screen.x;
+        let ty = origin.y + view.offset.y - surface_origin_screen.y;
+        let transform =
+            tiny_skia::Transform::from_scale(view.zoom, view.zoom).post_translate(tx, ty);
+        let surface_rect = Rect::from_xywh(
+            surface_origin_screen.x,
+            surface_origin_screen.y,
+            surface_size.0 as f32,
+            surface_size.1 as f32,
+        );
+        let visible_canvas = Rect::from_points(
+            Point::new(
+                (surface_origin_screen.x - origin.x - view.offset.x) / view.zoom,
+                (surface_origin_screen.y - origin.y - view.offset.y) / view.zoom,
+            ),
+            Point::new(
+                (surface_rect.right() - origin.x - view.offset.x) / view.zoom,
+                (surface_rect.bottom() - origin.y - view.offset.y) / view.zoom,
+            ),
+        );
+        let ctx = RenderCtx {
+            fonts: &self.fonts,
+            transform,
+            scale: view.zoom,
+            visible_canvas,
+        };
+        let grid = self.params.grid_enabled && opts.allow_grid;
+        let preview_is_spotlight = preview
+            .as_ref()
+            .is_some_and(|p| matches!(p.geometry, ObjectGeometry::Spotlight(_)));
+        let ui = if opts.show_interaction_ui {
+            Some(self.build_selection_visual())
+        } else {
+            None
+        };
+
+        let w = surface_size.0;
+        let h = surface_size.1;
+        let target_len = pixmap.data().len();
+        let expected_len = (w as usize).saturating_mul(h as usize).saturating_mul(4);
+        let valid_dims = w > 0 && h > 0 && target_len == expected_len;
+        let full_rect = IntRect::from_size(w, h);
+        let mut new_prev_dynamic = IntRect::EMPTY;
+
+        // Spatial-index culling: only objects intersecting the visible canvas
+        // are rasterised into the object layer.
+        let visible_indices = if valid_dims {
+            self.spatial_query_rect(active, visible_canvas.inflate(8.0 / view.zoom.max(0.01)))
+        } else {
+            Vec::new()
+        };
+
+        let mut dirty = full_rect;
+
+        if !valid_dims {
+            cache = None;
+            if !legacy_base {
+                if let Some(hook) = on_cache_miss.take() {
+                    hook(pixmap);
+                }
+            }
+            if grid {
+                render_grid(pixmap, &ctx, self.params.grid_size, opts.grid_light, 0.22);
+            }
+            let canvas = match active {
+                CanvasKind::Desktop => &self.desktop,
+                CanvasKind::Panel => &self.panel,
+            };
+            let raster_start = Instant::now();
+            render_scene_filtered(pixmap, &canvas.objects, None, preview.as_ref(), &ctx);
+            stats.raster_us = raster_start.elapsed().as_secs_f32() * 1_000_000.0;
+            let overlay_start = Instant::now();
+            new_prev_dynamic = draw_dynamic_overlays(
+                pixmap,
+                &self.laser,
+                preview.as_ref(),
+                ui.as_ref(),
+                &ctx,
+                opts,
+            );
+            stats.overlay_us = overlay_start.elapsed().as_secs_f32() * 1_000_000.0;
+            stats.full_redraw = true;
+            stats.dirty_rect = dirty;
+        } else {
+            let fp_start = Instant::now();
+            let base_key = scene_base_key(
+                &view,
+                origin,
+                surface_origin_screen,
+                surface_size,
+                grid,
+                self.params.grid_size,
+                opts.grid_light,
+                self.backdrop_stamp,
+            );
+            let objects_key = scene_objects_key(
+                canvas_kind_code,
+                canvas_revision,
+                &view,
+                origin,
+                surface_origin_screen,
+                surface_size,
+            );
+            let composite_key = {
+                let mut h = SceneHasher::new(0x434f_4d50);
+                h.u64(base_key);
+                h.u64(objects_key);
+                h.0
+            };
+            stats.fingerprint_us = fp_start.elapsed().as_secs_f32() * 1_000_000.0;
+
+            if !cache
+                .as_ref()
+                .is_some_and(|c| c.width == w && c.height == h)
+            {
+                cache = SceneCache::new(w, h);
+                new_prev_dynamic = IntRect::EMPTY;
+            }
+
+            let canvas = match active {
+                CanvasKind::Desktop => &self.desktop,
+                CanvasKind::Panel => &self.panel,
+            };
+
+            if let Some(cache) = cache.as_mut() {
+                if preview_is_spotlight {
+                    // Spotlight preview: reuse the base and object layers and
+                    // only recompose the dim/hole mask + object layer, instead
+                    // of rasterising every committed object on every move.
+                    if cache.base_key != base_key {
+                        let start = Instant::now();
+                        if legacy_base {
+                            if cache.base.data().len() == pixmap.data().len() {
+                                cache.base.data_mut().copy_from_slice(pixmap.data());
+                            }
+                        } else if let Some(hook) = on_cache_miss.take() {
+                            hook(&mut cache.base);
+                        }
+                        if grid {
+                            render_grid(
+                                &mut cache.base,
+                                &ctx,
+                                self.params.grid_size,
+                                opts.grid_light,
+                                0.22,
+                            );
+                        }
+                        cache.base_key = base_key;
+                        cache.composite_valid = false;
+                        stats.base_rebuilt = true;
+                        stats.raster_us += start.elapsed().as_secs_f32() * 1_000_000.0;
+                    }
+                    if cache.objects_key != objects_key {
+                        let start = Instant::now();
+                        cache.objects_layer.data_mut().fill(0);
+                        render_objects_layer(
+                            &mut cache.objects_layer,
+                            &canvas.objects,
+                            Some(&visible_indices),
+                            &ctx,
+                        );
+                        cache.objects_key = objects_key;
+                        cache.composite_valid = false;
+                        stats.objects_rebuilt = true;
+                        stats.raster_us += start.elapsed().as_secs_f32() * 1_000_000.0;
+                    }
+                    let start = Instant::now();
+                    pixmap.data_mut().copy_from_slice(cache.base.data());
+                    render_scene_spotlights(pixmap, &canvas.objects, preview.as_ref(), &ctx);
+                    pixmap.draw_pixmap(
+                        0,
+                        0,
+                        cache.objects_layer.as_ref(),
+                        &tiny_skia::PixmapPaint::default(),
+                        tiny_skia::Transform::identity(),
+                        None,
+                    );
+                    cache.composite_valid = false;
+                    cache.target_ptr = pixmap.data().as_ptr() as usize;
+                    stats.spotlight_preview = true;
+                    stats.full_redraw = true;
+                    stats.raster_us += start.elapsed().as_secs_f32() * 1_000_000.0;
+                } else {
+                    let mut rebuilt = false;
+                    if cache.base_key != base_key {
+                        let start = Instant::now();
+                        if legacy_base {
+                            if cache.base.data().len() == pixmap.data().len() {
+                                cache.base.data_mut().copy_from_slice(pixmap.data());
+                            }
+                        } else if let Some(hook) = on_cache_miss.take() {
+                            hook(&mut cache.base);
+                        }
+                        if grid {
+                            render_grid(
+                                &mut cache.base,
+                                &ctx,
+                                self.params.grid_size,
+                                opts.grid_light,
+                                0.22,
+                            );
+                        }
+                        cache.base_key = base_key;
+                        cache.composite_valid = false;
+                        stats.base_rebuilt = true;
+                        stats.raster_us += start.elapsed().as_secs_f32() * 1_000_000.0;
+                        rebuilt = true;
+                    }
+                    if cache.objects_key != objects_key {
+                        let start = Instant::now();
+                        cache.objects_layer.data_mut().fill(0);
+                        render_objects_layer(
+                            &mut cache.objects_layer,
+                            &canvas.objects,
+                            Some(&visible_indices),
+                            &ctx,
+                        );
+                        cache.objects_key = objects_key;
+                        cache.composite_valid = false;
+                        stats.objects_rebuilt = true;
+                        stats.raster_us += start.elapsed().as_secs_f32() * 1_000_000.0;
+                        rebuilt = true;
+                    }
+                    if !cache.composite_valid || cache.fingerprint != composite_key {
+                        let start = Instant::now();
+                        cache.pixmap.data_mut().copy_from_slice(cache.base.data());
+                        render_scene_spotlights(&mut cache.pixmap, &canvas.objects, None, &ctx);
+                        cache.pixmap.draw_pixmap(
+                            0,
+                            0,
+                            cache.objects_layer.as_ref(),
+                            &tiny_skia::PixmapPaint::default(),
+                            tiny_skia::Transform::identity(),
+                            None,
+                        );
+                        cache.composite_valid = true;
+                        cache.fingerprint = composite_key;
+                        stats.composite_rebuilt = true;
+                        stats.raster_us += start.elapsed().as_secs_f32() * 1_000_000.0;
+                        rebuilt = true;
+                    }
+                    stats.cache_hit = !rebuilt;
+                    let target_ptr = pixmap.data().as_ptr() as usize;
+                    let same_target = !legacy_base && !rebuilt && cache.target_ptr == target_ptr;
+                    let copy_start = Instant::now();
+                    let full_redraw = if rebuilt || !same_target {
+                        pixmap.data_mut().copy_from_slice(cache.pixmap.data());
+                        true
+                    } else if !self.prev_dynamic.is_empty() {
+                        copy_rect(
+                            cache.pixmap.data(),
+                            pixmap.data_mut(),
+                            w,
+                            h,
+                            self.prev_dynamic,
+                        );
+                        false
+                    } else {
+                        false
+                    };
+                    cache.target_ptr = target_ptr;
+                    stats.copy_us = copy_start.elapsed().as_secs_f32() * 1_000_000.0;
+
+                    let overlay_start = Instant::now();
+                    let cur = draw_dynamic_overlays(
+                        pixmap,
+                        &self.laser,
+                        preview.as_ref(),
+                        ui.as_ref(),
+                        &ctx,
+                        opts,
+                    );
+                    stats.overlay_us = overlay_start.elapsed().as_secs_f32() * 1_000_000.0;
+                    new_prev_dynamic = cur;
+                    dirty = if full_redraw {
+                        full_rect
+                    } else {
+                        self.prev_dynamic.union(&cur).clamp_to(w, h)
+                    };
+                    stats.full_redraw = full_redraw;
+                }
+
+                if preview_is_spotlight {
+                    let overlay_start = Instant::now();
+                    let cur = draw_dynamic_overlays(
+                        pixmap,
+                        &self.laser,
+                        preview.as_ref(),
+                        ui.as_ref(),
+                        &ctx,
+                        opts,
+                    );
+                    stats.overlay_us += overlay_start.elapsed().as_secs_f32() * 1_000_000.0;
+                    new_prev_dynamic = cur;
+                    dirty = full_rect;
+                    stats.full_redraw = true;
+                }
+                stats.dirty_rect = dirty;
+                if !grid && stats.base_rebuilt {
+                    // base layer was rebuilt with no grid: hook already painted
+                    // the complete base.
+                }
+            } else {
+                // Allocation failure for the 3-layer cache: direct full render.
+                if !legacy_base {
+                    if let Some(hook) = on_cache_miss.take() {
+                        hook(pixmap);
+                    }
+                }
+                if grid {
+                    render_grid(pixmap, &ctx, self.params.grid_size, opts.grid_light, 0.22);
+                }
+                let raster_start = Instant::now();
+                render_scene_filtered(
+                    pixmap,
+                    &canvas.objects,
+                    Some(&visible_indices),
+                    preview.as_ref(),
+                    &ctx,
+                );
+                stats.raster_us = raster_start.elapsed().as_secs_f32() * 1_000_000.0;
+                let overlay_start = Instant::now();
+                new_prev_dynamic = draw_dynamic_overlays(
+                    pixmap,
+                    &self.laser,
+                    preview.as_ref(),
+                    ui.as_ref(),
+                    &ctx,
+                    opts,
+                );
+                stats.overlay_us = overlay_start.elapsed().as_secs_f32() * 1_000_000.0;
+                stats.full_redraw = true;
+                stats.dirty_rect = full_rect;
+                dirty = full_rect;
+            }
+        }
+        self.scene_cache = cache;
+        self.preview = preview;
+        self.prev_dynamic = new_prev_dynamic;
+        self.render_stats = stats;
+        self.dirty = false;
+        (!self.laser.is_empty(), dirty)
+    }
+
+    fn build_selection_visual(&self) -> SelectionVisual {
+        let mut ui = SelectionVisual::default();
+        let canvas = self.active_canvas();
+        let z = self.zoom();
+        let editing_id = self.text_edit.as_ref().map(|e| match e.target {
+            EditTarget::Text { id } | EditTarget::Sticky { id } => id,
+        });
+        match canvas.selected.len() {
+            1 => {
+                let id = canvas.selected[0];
+                if let Some(obj) = canvas.find(id) {
+                    if editing_id != Some(id) {
+                        ui.outline = Some(obj.oriented_corners());
+                        ui.handles = resize_handle_points(obj);
+                        ui.rotate_anchor = Some(obj.local_to_world(Point::new(
+                            obj.local_bounds().x + obj.local_bounds().w / 2.0,
+                            obj.local_bounds().y,
+                        )));
+                        ui.rotate_handle = Some(rotate_handle_position(obj, z));
+                    }
+                }
+            }
+            n if n > 1 => {
+                let mut bbox: Option<Rect> = None;
+                for o in canvas
+                    .objects
+                    .iter()
+                    .filter(|o| canvas.selected.contains(&o.id))
+                {
+                    let a = o.world_aabb();
+                    bbox = Some(match bbox {
+                        Some(b) => b.union(&a),
+                        None => a,
+                    });
+                }
+                if let Some(b) = bbox {
+                    let b2 = b.inflate(3.0 / z);
+                    ui.multi_outline = Some([
+                        Point::new(b2.x, b2.y),
+                        Point::new(b2.right(), b2.y),
+                        Point::new(b2.right(), b2.bottom()),
+                        Point::new(b2.x, b2.bottom()),
+                    ]);
+                }
+            }
+            _ => {}
+        }
+
+        match &self.gesture {
+            Some(Gesture::Marquee(g)) => {
+                let r = Rect::from_points(g.start, g.current);
+                if r.w >= 2.0 || r.h >= 2.0 {
+                    ui.marquee = Some(r);
+                }
+            }
+            Some(Gesture::Screenshot(g)) => {
+                let r = Rect::from_points(g.start, g.current);
+                if r.w >= 2.0 || r.h >= 2.0 {
+                    ui.marquee = Some(r);
+                }
+            }
+            _ => {}
+        }
+
+        if self.effective_tool() == ToolKind::Eraser && self.gesture.is_none() {
+            if let Some(h) = self.hover_canvas {
+                ui.eraser_ring = Some((h, self.eraser_radius_canvas()));
+            }
+        }
+        if self.text_edit.is_some() {
+            if let Some((p, h)) = self.caret_visual() {
+                ui.caret = Some((p, h));
+            }
+        }
+        ui
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+fn edit_object_text_len(engine: &Engine) -> usize {
+    engine.edit_text_ref().len()
+}
+
+/// Map a caret byte offset in a sticky note to `(wrapped_line_index, x offset
+/// within the note's text area in canvas pixels)`, following the renderer's
+/// wrapping (including dropped spaces at wrap boundaries).
+fn sticky_caret_line(fonts: &FontStore, s: &StickyData, caret: usize) -> (usize, f32) {
+    let text = s.text.as_str();
+    let max_w = (s.rect.w - 28.0).max(8.0);
+    let lines = wrap_text(fonts, text, "Segoe UI", s.text_size, false, max_w);
+    if lines.is_empty() {
+        return (0, 0.0);
+    }
+    let caret = caret.min(text.len());
+    let mut pos = 0usize;
+    for (li, line) in lines.iter().enumerate() {
+        // Move past the paragraph break that ended the previous wrapped line.
+        if pos < text.len() && text.as_bytes()[pos] == b'\n' {
+            pos += 1;
+        }
+        // Spaces dropped at a wrap boundary are skipped before matching the line.
+        while pos < text.len() && text.as_bytes()[pos] == b' ' {
+            pos += 1;
+        }
+        let line_start = pos;
+        for ch in line.chars() {
+            if text[pos..].starts_with(ch) {
+                pos += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        let line_end = pos;
+        if caret <= line_end || li + 1 == lines.len() {
+            let mut c = caret.clamp(line_start, line_end);
+            while c > line_start && !text.is_char_boundary(c) {
+                c -= 1;
+            }
+            let prefix_w = fonts.line_width(&text[line_start..c], "Segoe UI", s.text_size, false);
+            return (li, prefix_w);
+        }
+    }
+    (lines.len().saturating_sub(1), 0.0)
+}
+
+pub fn rgb_to_hex(rgb: [u8; 3]) -> String {
+    format!("#{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2])
+}
+
+#[allow(clippy::too_many_arguments)]
+fn recognize_freehand(points: &[StrokePoint], meta: &FreehandMeta) -> Option<Object> {
+    use super::recognize::recognize;
+    let pts: Vec<Point> = points.iter().map(|p| Point::new(p.x, p.y)).collect();
+    let rec = recognize(&pts)?;
+    let (kind, geometry, corner_radius) = (rec.kind, rec.geometry, rec.corner_radius);
+    Some(Object::new(
+        0,
+        ObjectGeometry::Shape(ShapeData {
+            kind,
+            geometry,
+            width: meta.width.max(1.0),
+            fill: None,
+            corner_radius,
+        }),
+        meta.color,
+        meta.opacity,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_stroke_object(
+    id: u64,
+    kind: FreehandKind,
+    points: Vec<StrokePoint>,
+    color: [u8; 3],
+    opacity: f32,
+    width: f32,
+    tip: TipShape,
+    speed_sensitive: bool,
+    seed: u32,
+) -> Object {
+    Object::new(
+        id,
+        ObjectGeometry::Stroke(StrokeData {
+            kind,
+            points,
+            width,
+            tip,
+            speed_sensitive,
+            seed,
+        }),
+        color,
+        opacity,
+    )
+}
+
+fn resize_handle_points(obj: &Object) -> Vec<(Handle, Point)> {
+    let b = obj.local_bounds();
+    let c = b.center();
+    let local = [
+        (Handle::TopLeft, Point::new(b.x, b.y)),
+        (Handle::Top, Point::new(c.x, b.y)),
+        (Handle::TopRight, Point::new(b.right(), b.y)),
+        (Handle::Right, Point::new(b.right(), c.y)),
+        (Handle::BottomRight, Point::new(b.right(), b.bottom())),
+        (Handle::Bottom, Point::new(c.x, b.bottom())),
+        (Handle::BottomLeft, Point::new(b.x, b.bottom())),
+        (Handle::Left, Point::new(b.x, c.y)),
+    ];
+    local
+        .iter()
+        .map(|(h, p)| (*h, obj.local_to_world(*p)))
+        .collect()
+}
+
+fn rotate_handle_position(obj: &Object, zoom: f32) -> Point {
+    let b = obj.local_bounds();
+    obj.local_to_world(Point::new(b.x + b.w / 2.0, b.y - 28.0 / zoom.max(0.01)))
+}
+
+fn resize_anchor_local(b: Rect, handle: Handle) -> Point {
+    let c = b.center();
+    match handle {
+        Handle::TopLeft => Point::new(b.right(), b.bottom()),
+        Handle::Top => Point::new(c.x, b.bottom()),
+        Handle::TopRight => Point::new(b.x, b.bottom()),
+        Handle::Right => Point::new(b.x, c.y),
+        Handle::BottomRight => Point::new(b.x, b.y),
+        Handle::Bottom => Point::new(c.x, b.y),
+        Handle::BottomLeft => Point::new(b.right(), b.y),
+        Handle::Left => Point::new(b.right(), c.y),
+        Handle::Rotate => c,
+    }
+}
+
+fn compute_resize(
+    g: &ResizeG,
+    canvas_pt: Point,
+    mods: Mods,
+    zoom: f32,
+    fonts: &FontStore,
+) -> Option<(Object, bool)> {
+    let (affects_x, affects_y) = match g.handle {
+        Handle::Left | Handle::Right => (true, false),
+        Handle::Top | Handle::Bottom => (false, true),
+        Handle::Rotate => (false, false),
+        _ => (true, true),
+    };
+    let b0 = g.obj_start.local_bounds();
+    let rel = rotate_point(canvas_pt, g.pivot_start, -g.rotation);
+    let mut sx = 1.0f32;
+    let mut sy = 1.0f32;
+    if affects_x {
+        let den = match g.handle {
+            Handle::Left | Handle::TopLeft | Handle::BottomLeft => b0.x - g.anchor_local.x,
+            _ => b0.right() - g.anchor_local.x,
+        };
+        if den.abs() > 0.01 {
+            let min_scale = ((4.0 / zoom).max(0.5) / den.abs()).min(1.0);
+            sx = ((rel.x - g.anchor_local.x) / den).clamp(min_scale, 60.0);
+        }
+    }
+    if affects_y {
+        let den = match g.handle {
+            Handle::Top | Handle::TopLeft | Handle::TopRight => b0.y - g.anchor_local.y,
+            _ => b0.bottom() - g.anchor_local.y,
+        };
+        if den.abs() > 0.01 {
+            let min_scale = ((4.0 / zoom).max(0.5) / den.abs()).min(1.0);
+            sy = ((rel.y - g.anchor_local.y) / den).clamp(min_scale, 60.0);
+        }
+    }
+    if mods.shift && affects_x && affects_y {
+        let s = sx.max(sy);
+        sx = s;
+        sy = s;
+    }
+    let changed = (sx - 1.0).abs() > 1e-4 || (sy - 1.0).abs() > 1e-4;
+    if !changed {
+        return Some((g.obj_start.clone(), false));
+    }
+    let mut obj = g.obj_start.clone();
+    obj.geometry
+        .apply_scale(g.anchor_local.x, g.anchor_local.y, sx, sy);
+    // Keep cached text metrics accurate after scaling.
+    if let ObjectGeometry::Text(t) = &mut obj.geometry {
+        let measured = fonts.measure(&t.text, &t.font_family, t.size, t.bold, t.align);
+        t.layout_size = [
+            measured[0].max(t.size * 0.28),
+            measured[1].max(t.size * 1.05),
+        ];
+    }
+    // Keep the opposite anchor fixed in world space, compensating for rotation.
+    let anchor_after = obj.local_to_world(g.anchor_local);
+    let dx = g.anchor_world.x - anchor_after.x;
+    let dy = g.anchor_world.y - anchor_after.y;
+    if dx.is_finite() && dy.is_finite() {
+        obj.translate(dx, dy);
+    }
+    Some((obj, true))
+}
+
+/// Build geometry for a drag-created shape with Shift/Alt constraints.
+/// `zoom` converts the minimum drag sizes (defined in screen pixels) into
+/// canvas units, so a small drag on a zoomed-in canvas still creates a shape.
+/// Returns `(geometry, is_valid_size)`.
+pub fn build_shape_geometry(
+    kind: &ShapeKind,
+    start: Point,
+    end: Point,
+    mods: Mods,
+    polygon_sides: u32,
+    zoom: f32,
+) -> (ShapeGeometry, bool) {
+    let z = if zoom.is_finite() {
+        zoom.max(0.01)
+    } else {
+        1.0
+    };
+    let mut end = end;
+    match kind {
+        ShapeKind::Line | ShapeKind::Arrow | ShapeKind::DoubleArrow => {
+            if mods.shift {
+                let dx = end.x - start.x;
+                let dy = end.y - start.y;
+                let len = (dx * dx + dy * dy).sqrt();
+                let angle = dy.atan2(dx);
+                let snapped =
+                    (angle / (std::f32::consts::PI / 12.0)).round() * (std::f32::consts::PI / 12.0);
+                end = Point::new(start.x + snapped.cos() * len, start.y + snapped.sin() * len);
+            }
+            let valid = start.distance(end) >= 3.0 / z;
+            (ShapeGeometry::Line { start, end }, valid)
+        }
+        ShapeKind::Circle => {
+            let radius = start.distance(end);
+            let valid = radius >= 2.0 / z;
+            (
+                ShapeGeometry::Circle {
+                    center: start,
+                    radius: radius.max(0.05),
+                },
+                valid,
+            )
+        }
+        ShapeKind::Polygon => {
+            let radius = start.distance(end);
+            let angle = (end.y - start.y).atan2(end.x - start.x).to_degrees();
+            let sides = polygon_sides.clamp(3, 12);
+            let valid = radius >= 4.0 / z;
+            (
+                ShapeGeometry::Polygon {
+                    center: start,
+                    radius: radius.max(0.05),
+                    sides,
+                    angle_deg: angle,
+                },
+                valid,
+            )
+        }
+        ShapeKind::Freeform => (ShapeGeometry::Freeform(vec![start]), false),
+        _ => {
+            // Rectangles, ellipses & triangles drag out a bounding box.
+            let rect = if mods.alt {
+                // Alt: draw from the centre outwards.
+                let w = (end.x - start.x).abs() * 2.0;
+                let h = (end.y - start.y).abs() * 2.0;
+                let (mut w, mut h) = (w, h);
+                if mods.shift {
+                    let side = w.max(h);
+                    w = side;
+                    h = side;
+                }
+                Rect::from_center(start.x, start.y, w, h)
+            } else if mods.shift {
+                let side = (end.x - start.x).abs().max((end.y - start.y).abs());
+                let x = if end.x >= start.x {
+                    start.x
+                } else {
+                    start.x - side
+                };
+                let y = if end.y >= start.y {
+                    start.y
+                } else {
+                    start.y - side
+                };
+                Rect::from_xywh(x, y, side, side)
+            } else {
+                Rect::from_points(start, end)
+            };
+            let valid = rect.w >= 3.0 / z && rect.h >= 3.0 / z;
+            let geom = match kind {
+                ShapeKind::Ellipse => ShapeGeometry::Ellipse(rect),
+                ShapeKind::Triangle => ShapeGeometry::Triangle(rect),
+                _ => ShapeGeometry::Rect(rect),
+            };
+            (geom, valid)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Extended shape set and selection quick actions
+// ---------------------------------------------------------------------------
+
+/// Quick actions for the current selection (or every object on the canvas
+/// when nothing is selected).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SelectionAction {
+    Straighten,
+    CloseShape,
+    Smooth,
+    Regularize,
+    RoundCorners,
+    BringToFront,
+    SendToBack,
+}
+
+fn regular_polygon_vertices(
+    center: Point,
+    rx: f32,
+    ry: f32,
+    sides: usize,
+    rotation_deg: f32,
+) -> Vec<Point> {
+    let rot = rotation_deg.to_radians();
+    (0..sides.max(3))
+        .map(|i| {
+            let a = rot + std::f32::consts::TAU * i as f32 / sides.max(3) as f32;
+            Point::new(center.x + rx * a.cos(), center.y + ry * a.sin())
+        })
+        .collect()
+}
+
+/// Vertices (in order) for the extended shape set. Shapes that already have a
+/// dedicated geometry type return an empty list.
+pub fn extended_shape_vertices(kind: ShapeKind, r: Rect) -> Vec<Point> {
+    let cx = r.x + r.w / 2.0;
+    let cy = r.y + r.h / 2.0;
+    let (rx, ry) = (r.w / 2.0, r.h / 2.0);
+    match kind {
+        ShapeKind::RightTriangle => vec![
+            Point::new(r.x, r.y),
+            Point::new(r.x, r.bottom()),
+            Point::new(r.right(), r.bottom()),
+        ],
+        ShapeKind::Diamond => vec![
+            Point::new(cx, r.y),
+            Point::new(r.right(), cy),
+            Point::new(cx, r.bottom()),
+            Point::new(r.x, cy),
+        ],
+        ShapeKind::Parallelogram => {
+            let skew = r.w * 0.22;
+            vec![
+                Point::new(r.x + skew, r.y),
+                Point::new(r.right(), r.y),
+                Point::new(r.right() - skew, r.bottom()),
+                Point::new(r.x, r.bottom()),
+            ]
+        }
+        ShapeKind::Trapezoid => {
+            let inset = r.w * 0.22;
+            vec![
+                Point::new(r.x + inset, r.y),
+                Point::new(r.right() - inset, r.y),
+                Point::new(r.right(), r.bottom()),
+                Point::new(r.x, r.bottom()),
+            ]
+        }
+        ShapeKind::Pentagon => regular_polygon_vertices(Point::new(cx, cy), rx, ry, 5, -90.0),
+        ShapeKind::Hexagon => regular_polygon_vertices(Point::new(cx, cy), rx, ry, 6, -90.0),
+        ShapeKind::Octagon => regular_polygon_vertices(Point::new(cx, cy), rx, ry, 8, -22.5),
+        ShapeKind::Star => {
+            let mut pts = Vec::with_capacity(10);
+            for i in 0..10 {
+                let a = -std::f32::consts::FRAC_PI_2 + std::f32::consts::PI * i as f32 / 5.0;
+                let f = if i % 2 == 0 { 1.0 } else { 0.45 };
+                pts.push(Point::new(cx + rx * f * a.cos(), cy + ry * f * a.sin()));
+            }
+            pts
+        }
+        ShapeKind::Heart => (0..28)
+            .map(|i| {
+                let t = i as f32 / 28.0 * std::f32::consts::TAU;
+                let x = 16.0 * t.sin().powi(3);
+                let y = 13.0 * t.cos()
+                    - 5.0 * (2.0 * t).cos()
+                    - 2.0 * (3.0 * t).cos()
+                    - (4.0 * t).cos();
+                Point::new(cx + x / 16.0 * rx, cy - y / 16.0 * ry)
+            })
+            .collect(),
+        ShapeKind::Cross => {
+            let ax = r.w * 0.36;
+            let ay = r.h * 0.36;
+            vec![
+                Point::new(r.x + ax, r.y),
+                Point::new(r.right() - ax, r.y),
+                Point::new(r.right() - ax, r.y + ay),
+                Point::new(r.right(), r.y + ay),
+                Point::new(r.right(), r.bottom() - ay),
+                Point::new(r.right() - ax, r.bottom() - ay),
+                Point::new(r.right() - ax, r.bottom()),
+                Point::new(r.x + ax, r.bottom()),
+                Point::new(r.x + ax, r.bottom() - ay),
+                Point::new(r.x, r.bottom() - ay),
+                Point::new(r.x, r.y + ay),
+                Point::new(r.x + ax, r.y + ay),
+            ]
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Geometry used by the shape gallery and by the "straighten" action.
+pub fn gallery_geometry(kind: ShapeKind, r: Rect, sides: u32) -> ShapeGeometry {
+    let center = Point::new(r.x + r.w / 2.0, r.y + r.h / 2.0);
+    match kind {
+        ShapeKind::Line | ShapeKind::Arrow | ShapeKind::DoubleArrow => ShapeGeometry::Line {
+            start: Point::new(r.x, center.y),
+            end: Point::new(r.right(), center.y),
+        },
+        ShapeKind::Rectangle | ShapeKind::RoundedRectangle => ShapeGeometry::Rect(r),
+        ShapeKind::Ellipse => ShapeGeometry::Ellipse(r),
+        ShapeKind::Circle => ShapeGeometry::Circle {
+            center,
+            radius: r.w.min(r.h) / 2.0,
+        },
+        ShapeKind::Triangle => ShapeGeometry::Triangle(r),
+        ShapeKind::Polygon => ShapeGeometry::Polygon {
+            center,
+            radius: r.w.min(r.h) / 2.0,
+            sides: sides.clamp(3, 12),
+            angle_deg: -90.0,
+        },
+        ShapeKind::Freeform => ShapeGeometry::Freeform(vec![
+            Point::new(r.x, r.y),
+            Point::new(r.right(), r.y),
+            Point::new(r.right(), r.bottom()),
+            Point::new(r.x, r.bottom()),
+        ]),
+        other => ShapeGeometry::Freeform(extended_shape_vertices(other, r)),
+    }
+}
+
+fn chaikin(points: &[StrokePoint]) -> Vec<StrokePoint> {
+    if points.len() < 3 {
+        return points.to_vec();
+    }
+    let mut out = Vec::with_capacity(points.len() * 2);
+    out.push(points[0]);
+    for pair in points.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        let p = (a.pressure + b.pressure) / 2.0;
+        out.push(StrokePoint::new(
+            a.x * 0.75 + b.x * 0.25,
+            a.y * 0.75 + b.y * 0.25,
+            p,
+        ));
+        out.push(StrokePoint::new(
+            a.x * 0.25 + b.x * 0.75,
+            a.y * 0.25 + b.y * 0.75,
+            p,
+        ));
+    }
+    if let Some(last) = points.last() {
+        out.push(*last);
+    }
+    out
+}
+
+fn straightened(obj: &Object) -> Option<ShapeData> {
+    match &obj.geometry {
+        ObjectGeometry::Stroke(s) => {
+            let pts: Vec<Point> = s.points.iter().map(|p| Point::new(p.x, p.y)).collect();
+            let rec = super::recognize::recognize(&pts)?;
+            Some(ShapeData {
+                kind: rec.kind,
+                geometry: rec.geometry,
+                width: s.width,
+                fill: None,
+                corner_radius: rec.corner_radius,
+            })
+        }
+        ObjectGeometry::Shape(sd) => {
+            let b = sd.geometry.bounds();
+            let geom = match sd.kind {
+                ShapeKind::Line | ShapeKind::Arrow | ShapeKind::DoubleArrow => match &sd.geometry {
+                    ShapeGeometry::Line { start, end } => ShapeGeometry::Line {
+                        start: *start,
+                        end: *end,
+                    },
+                    _ => ShapeGeometry::Line {
+                        start: Point::new(b.x, b.y + b.h / 2.0),
+                        end: Point::new(b.right(), b.y + b.h / 2.0),
+                    },
+                },
+                kind => gallery_geometry(kind, b, 5),
+            };
+            Some(ShapeData {
+                geometry: geom,
+                ..sd.clone()
+            })
+        }
+        _ => None,
+    }
+}
+
+fn transformed_geometry(
+    obj: &Object,
+    action: SelectionAction,
+    corner_radius: f32,
+    polygon_sides: u32,
+    max_stroke_points: usize,
+) -> Option<ObjectGeometry> {
+    match action {
+        SelectionAction::Straighten => Some(ObjectGeometry::Shape(straightened(obj)?)),
+        SelectionAction::CloseShape => match &obj.geometry {
+            ObjectGeometry::Shape(sd) => match &sd.geometry {
+                ShapeGeometry::Freeform(pts) if pts.len() >= 3 => {
+                    let mut pts = pts.clone();
+                    if pts.first() != pts.last() {
+                        pts.push(pts[0]);
+                    }
+                    Some(ObjectGeometry::Shape(ShapeData {
+                        geometry: ShapeGeometry::Freeform(pts),
+                        ..sd.clone()
+                    }))
+                }
+                _ => None,
+            },
+            _ => None,
+        },
+        SelectionAction::Smooth => match &obj.geometry {
+            ObjectGeometry::Stroke(sd) if sd.points.len() >= 3 => {
+                // Chaikin doubles the point count: refuse growth that would
+                // exceed the per-stroke or remaining per-canvas point budget.
+                let new_len = sd.points.len().saturating_mul(2).saturating_sub(1);
+                if new_len > max_stroke_points {
+                    return None;
+                }
+                let mut sd = sd.clone();
+                sd.points = chaikin(&sd.points);
+                Some(ObjectGeometry::Stroke(sd))
+            }
+            _ => None,
+        },
+        SelectionAction::Regularize => match &obj.geometry {
+            ObjectGeometry::Shape(sd) => {
+                let b = sd.geometry.bounds();
+                let side = b.w.max(b.h).max(4.0);
+                let rect = Rect::from_xywh(
+                    b.x + b.w / 2.0 - side / 2.0,
+                    b.y + b.h / 2.0 - side / 2.0,
+                    side,
+                    side,
+                );
+                let kind = if sd.kind == ShapeKind::Ellipse {
+                    ShapeKind::Circle
+                } else {
+                    sd.kind
+                };
+                let geom = match kind {
+                    ShapeKind::Polygon => ShapeGeometry::Polygon {
+                        center: Point::new(rect.x + rect.w / 2.0, rect.y + rect.h / 2.0),
+                        radius: side / 2.0,
+                        sides: polygon_sides.clamp(3, 12),
+                        angle_deg: -90.0,
+                    },
+                    _ => gallery_geometry(kind, rect, polygon_sides),
+                };
+                Some(ObjectGeometry::Shape(ShapeData {
+                    kind,
+                    geometry: geom,
+                    ..sd.clone()
+                }))
+            }
+            _ => None,
+        },
+        SelectionAction::RoundCorners => match &obj.geometry {
+            ObjectGeometry::Shape(sd) if sd.kind == ShapeKind::Rectangle => {
+                Some(ObjectGeometry::Shape(ShapeData {
+                    kind: ShapeKind::RoundedRectangle,
+                    corner_radius: corner_radius.max(6.0),
+                    ..sd.clone()
+                }))
+            }
+            _ => None,
+        },
+        SelectionAction::BringToFront | SelectionAction::SendToBack => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dynamic overlay dirty boxes (dirty-rect presentation)
+// ---------------------------------------------------------------------------
+
+fn map_rect_to_pixels(rect: Rect, ctx: &RenderCtx) -> Rect {
+    let corners = [
+        Point::new(rect.x, rect.y),
+        Point::new(rect.x + rect.w, rect.y),
+        Point::new(rect.x + rect.w, rect.y + rect.h),
+        Point::new(rect.x, rect.y + rect.h),
+    ];
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for p in corners {
+        let mut sp = tiny_skia::Point::from_xy(p.x, p.y);
+        ctx.transform.map_point(&mut sp);
+        min_x = min_x.min(sp.x);
+        min_y = min_y.min(sp.y);
+        max_x = max_x.max(sp.x);
+        max_y = max_y.max(sp.y);
+    }
+    Rect::from_xywh(
+        min_x,
+        min_y,
+        (max_x - min_x).max(0.0),
+        (max_y - min_y).max(0.0),
+    )
+}
+
+fn object_pixel_dirty(obj: &Object, ctx: &RenderCtx, w: u32, h: u32) -> IntRect {
+    if matches!(obj.geometry, ObjectGeometry::Spotlight(_)) {
+        return IntRect::from_size(w, h);
+    }
+    let b = obj.world_aabb();
+    if !b.x.is_finite() || !b.y.is_finite() || !b.w.is_finite() || !b.h.is_finite() {
+        return IntRect::from_size(w, h);
+    }
+    // Sticky notes cast a soft shadow, ruler ticks and rotated markers can
+    // extend beyond the tight local bounds: inflate by a safe screen margin.
+    IntRect::from_rect_f32(map_rect_to_pixels(b, ctx), 12.0).clamp_to(w, h)
+}
+
+fn laser_pixel_dirty(
+    points: &[LaserPoint],
+    now_ms: f64,
+    ctx: &RenderCtx,
+    w: u32,
+    h: u32,
+) -> IntRect {
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    let mut any = false;
+    for p in points {
+        let age = now_ms - p.time_ms;
+        if !age.is_finite() || age >= LASER_LIFETIME_MS {
+            continue;
+        }
+        let mut sp = tiny_skia::Point::from_xy(p.x, p.y);
+        ctx.transform.map_point(&mut sp);
+        if !sp.x.is_finite() || !sp.y.is_finite() {
+            return IntRect::from_size(w, h);
+        }
+        min_x = min_x.min(sp.x);
+        min_y = min_y.min(sp.y);
+        max_x = max_x.max(sp.x);
+        max_y = max_y.max(sp.y);
+        any = true;
+    }
+    if !any {
+        return IntRect::EMPTY;
+    }
+    // Glow radius is 19px + anti-alias slack.
+    IntRect::from_rect_f32(
+        Rect::from_xywh(min_x, min_y, max_x - min_x, max_y - min_y),
+        28.0,
+    )
+    .clamp_to(w, h)
+}
+
+fn selection_pixel_dirty(ui: &SelectionVisual, ctx: &RenderCtx, w: u32, h: u32) -> IntRect {
+    let mut out = IntRect::EMPTY;
+    let mut add_point = |p: Point, margin: f32| {
+        let mut sp = tiny_skia::Point::from_xy(p.x, p.y);
+        ctx.transform.map_point(&mut sp);
+        if sp.x.is_finite() && sp.y.is_finite() {
+            out = out.union(
+                &IntRect::from_rect_f32(Rect::from_xywh(sp.x, sp.y, 0.0, 0.0), margin)
+                    .clamp_to(w, h),
+            );
+        } else {
+            out = IntRect::from_size(w, h);
+        }
+    };
+    for corners in [ui.outline.as_ref(), ui.multi_outline.as_ref()]
+        .into_iter()
+        .flatten()
+    {
+        for p in corners {
+            add_point(*p, 8.0);
+        }
+    }
+    for (_, p) in &ui.handles {
+        add_point(*p, 16.0);
+    }
+    if let Some(p) = ui.rotate_handle {
+        add_point(p, 18.0);
+    }
+    if let Some(p) = ui.rotate_anchor {
+        add_point(p, 10.0);
+    }
+    if let Some(rect) = ui.marquee {
+        out = out.union(&IntRect::from_rect_f32(map_rect_to_pixels(rect, ctx), 4.0).clamp_to(w, h));
+    }
+    if let Some((center, radius)) = ui.eraser_ring {
+        let r_px = (radius * ctx.scale).abs().max(0.0) + 8.0;
+        let mut sp = tiny_skia::Point::from_xy(center.x, center.y);
+        ctx.transform.map_point(&mut sp);
+        out = out.union(
+            &IntRect::from_rect_f32(Rect::from_xywh(sp.x, sp.y, 0.0, 0.0), r_px).clamp_to(w, h),
+        );
+    }
+    if let Some((origin, height)) = ui.caret {
+        let mut sp = tiny_skia::Point::from_xy(origin.x, origin.y);
+        ctx.transform.map_point(&mut sp);
+        let h_px = (height * ctx.scale).abs().max(0.0);
+        out = out.union(
+            &IntRect::from_rect_f32(Rect::from_xywh(sp.x, sp.y, 0.0, h_px), 6.0).clamp_to(w, h),
+        );
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_dynamic_overlays(
+    pixmap: &mut tiny_skia::Pixmap,
+    laser: &[LaserPoint],
+    preview: Option<&Object>,
+    ui: Option<&SelectionVisual>,
+    ctx: &RenderCtx,
+    opts: &RenderOptions,
+) -> IntRect {
+    let w = pixmap.width();
+    let h = pixmap.height();
+    let mut cur = IntRect::EMPTY;
+    if let Some(preview) = preview {
+        if !matches!(preview.geometry, ObjectGeometry::Spotlight(_)) {
+            cur = cur.union(&object_pixel_dirty(preview, ctx, w, h));
+            render_preview_object(pixmap, preview, ctx);
+        }
+    }
+    if !laser.is_empty() {
+        let b = laser_pixel_dirty(laser, opts.now_ms, ctx, w, h);
+        cur = cur.union(&b);
+        render_laser(pixmap, laser, ctx, opts.now_ms);
+    }
+    if let Some(ui) = ui {
+        let b = selection_pixel_dirty(ui, ctx, w, h);
+        cur = cur.union(&b);
+        render_selection_ui(pixmap, ctx, ui, opts.accent);
+    }
+    cur.clamp_to(w, h)
+}
+
+// ---------------------------------------------------------------------------
+// Committed-scene fingerprint (DR-12 cache key)
+// ---------------------------------------------------------------------------
+
+/// Small FNV-1a style mixer used only for cache keys. Covers every field that
+/// can change committed-scene pixels, so a cache hit is always visually exact.
+struct SceneHasher(u64);
+
+impl SceneHasher {
+    fn new(tag: u64) -> Self {
+        SceneHasher(0xcbf2_9ce4_8422_2325 ^ tag)
+    }
+    #[inline]
+    fn u32(&mut self, v: u32) {
+        self.0 ^= v as u64;
+        self.0 = self.0.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    #[inline]
+    fn u64(&mut self, v: u64) {
+        self.u32(v as u32);
+        self.u32((v >> 32) as u32);
+    }
+    #[inline]
+    fn bool(&mut self, v: bool) {
+        self.u32(v as u32);
+    }
+    #[inline]
+    fn f32(&mut self, v: f32) {
+        // Normalise -0.0 so it hashes like +0.0.
+        let bits = if v == 0.0 {
+            0.0f32.to_bits()
+        } else {
+            v.to_bits()
+        };
+        self.u32(bits);
+    }
+    fn point(&mut self, p: Point) {
+        self.f32(p.x);
+        self.f32(p.y);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scene_base_key(
+    view: &View,
+    origin: Point,
+    surface_origin: Point,
+    surface_size: (u32, u32),
+    grid: bool,
+    grid_size: f32,
+    grid_light: bool,
+    backdrop_stamp: u64,
+) -> u64 {
+    let mut h = SceneHasher::new(0x4241_5345);
+    h.f32(view.zoom);
+    h.point(view.offset);
+    h.point(origin);
+    h.point(surface_origin);
+    h.u32(surface_size.0);
+    h.u32(surface_size.1);
+    h.bool(grid);
+    h.f32(grid_size);
+    h.bool(grid_light);
+    h.u64(backdrop_stamp);
+    h.0 | 1
+}
+
+fn scene_objects_key(
+    canvas_kind: u32,
+    revision: u64,
+    view: &View,
+    origin: Point,
+    surface_origin: Point,
+    surface_size: (u32, u32),
+) -> u64 {
+    let mut h = SceneHasher::new(0x4f42_4a53);
+    h.u32(canvas_kind);
+    h.u64(revision);
+    h.f32(view.zoom);
+    h.point(view.offset);
+    h.point(origin);
+    h.point(surface_origin);
+    h.u32(surface_size.0);
+    h.u32(surface_size.1);
+    h.0 | 1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::settings::AppSettings;
+    use crate::drawing::recognize::recognize;
+
+    fn test_fonts() -> Arc<FontStore> {
+        static FONTS: std::sync::OnceLock<Arc<FontStore>> = std::sync::OnceLock::new();
+        FONTS.get_or_init(|| Arc::new(FontStore::new())).clone()
+    }
+
+    fn engine(tool: ToolKind) -> Engine {
+        let mut s = AppSettings::default();
+        s.drawing.tool = tool;
+        s.mouse.tap_guard_enabled = false;
+        s.mouse.min_point_distance = 0.0;
+        Engine::new(&s, test_fonts())
+    }
+
+    #[test]
+    fn quick_text_controls_update_params_and_settings() {
+        let mut e = engine(ToolKind::Pen);
+        let mut s = AppSettings::default();
+        let ev = e.set_font_size(48.0);
+        assert!(matches!(ev.last(), Some(EngineEvent::ParamsChanged(_))));
+        assert_eq!(e.params.font_size, 48.0);
+        e.adjust_font_size(4.0);
+        assert_eq!(e.params.font_size, 52.0);
+        e.set_font_size(1000.0);
+        assert_eq!(e.params.font_size, FONT_SIZE_MAX);
+        e.set_font_size(-5.0);
+        assert_eq!(e.params.font_size, FONT_SIZE_MIN);
+        e.set_font_size(64.0);
+        assert!(
+            e.set_font_size(64.0).is_empty(),
+            "unchanged size is a no-op"
+        );
+        e.toggle_font_bold();
+        assert!(e.params.font_bold);
+        e.set_text_align(TextAlign::Center);
+        assert_eq!(e.params.text_align, TextAlign::Center);
+        e.toggle_snap_to_grid();
+        assert!(e.params.snap_to_grid);
+        e.adjust_smoothing(0.6);
+        assert!((e.params.smoothing - 1.0).abs() < 1e-4);
+        e.adjust_smoothing(-5.0);
+        assert!(e.params.smoothing.abs() < 1e-4);
+        assert!(e.params.apply_to_settings(&mut s));
+        assert_eq!(s.drawing.font_size, 64.0);
+        assert!(s.drawing.font_bold);
+        assert_eq!(s.drawing.text_align, TextAlign::Center);
+        assert!(s.drawing.snap_to_grid);
+        assert!((s.drawing.smoothing - 0.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn editing_text_follows_live_font_size_changes() {
+        let mut e = engine(ToolKind::Text);
+        e.pointer_down(
+            PointerButton::Left,
+            Point::new(60.0, 60.0),
+            Mods::default(),
+            100.0,
+            &NoScreen,
+        );
+        e.pointer_up(
+            PointerButton::Left,
+            Point::new(60.0, 60.0),
+            Mods::default(),
+            120.0,
+            &NoScreen,
+        );
+        assert!(
+            e.is_text_editing(),
+            "click with the text tool starts editing"
+        );
+        for ch in "Hi".chars() {
+            e.text_input_char(ch);
+        }
+        e.set_font_size(72.0);
+        let size = e
+            .active_canvas()
+            .objects
+            .iter()
+            .find_map(|o| match &o.geometry {
+                ObjectGeometry::Text(t) => Some(t.size),
+                _ => None,
+            })
+            .expect("text object exists while editing");
+        assert!((size - 72.0).abs() < 1e-4, "edited text follows font size");
+        e.finish_text_edit(true);
+        assert_eq!(e.params.font_size, 72.0);
+    }
+
+    #[test]
+    fn committed_scene_cache_matches_fresh_render_and_invalidates() {
+        let mut e = engine(ToolKind::Rectangle);
+        left_drag(
+            &mut e,
+            Point::new(30.0, 30.0),
+            Point::new(120.0, 90.0),
+            4,
+            100.0,
+            10.0,
+        );
+        let opts = RenderOptions {
+            now_ms: 1000.0,
+            ..Default::default()
+        };
+        let mut a = tiny_skia::Pixmap::new(200, 160).unwrap();
+        e.render_active(&mut a, Point::new(0.0, 0.0), (200, 160), &opts);
+        // Second render is served from the committed-scene cache.
+        let mut b = tiny_skia::Pixmap::new(200, 160).unwrap();
+        e.render_active(&mut b, Point::new(0.0, 0.0), (200, 160), &opts);
+        assert_eq!(a.data(), b.data(), "cache hit must equal the first render");
+        assert!(e.scene_cache.is_some(), "committed scene layer is cached");
+        // A cold engine renders the same pixels.
+        let mut fresh = engine(ToolKind::Rectangle);
+        left_drag(
+            &mut fresh,
+            Point::new(30.0, 30.0),
+            Point::new(120.0, 90.0),
+            4,
+            100.0,
+            10.0,
+        );
+        let mut c = tiny_skia::Pixmap::new(200, 160).unwrap();
+        fresh.render_active(&mut c, Point::new(0.0, 0.0), (200, 160), &opts);
+        assert_eq!(a.data(), c.data());
+        // Undo changes the scene: the cache invalidates and matches a cold render.
+        e.undo();
+        let mut d = tiny_skia::Pixmap::new(200, 160).unwrap();
+        e.render_active(&mut d, Point::new(0.0, 0.0), (200, 160), &opts);
+        assert_ne!(a.data(), d.data(), "cache must invalidate after undo");
+        fresh.undo();
+        let mut f = tiny_skia::Pixmap::new(200, 160).unwrap();
+        fresh.render_active(&mut f, Point::new(0.0, 0.0), (200, 160), &opts);
+        assert_eq!(d.data(), f.data());
+        // Switching the backdrop stamp invalidates the cache key (the runtime
+        // painted a different backdrop); committed pixels are unchanged but
+        // the layer is rebuilt for the new stamp.
+        let before_fp = e.scene_cache.as_ref().unwrap().fingerprint;
+        e.set_backdrop_stamp(42);
+        let mut g = tiny_skia::Pixmap::new(200, 160).unwrap();
+        e.render_active(&mut g, Point::new(0.0, 0.0), (200, 160), &opts);
+        assert_ne!(e.scene_cache.as_ref().unwrap().fingerprint, before_fp);
+        assert_eq!(g.data(), f.data());
+        e.drop_scene_cache();
+        assert!(e.scene_cache.is_none());
+    }
+
+    #[test]
+    fn cache_miss_hook_runs_on_miss_only_and_is_not_needed_for_cache_hits() {
+        let mut e = engine(ToolKind::Rectangle);
+        left_drag(
+            &mut e,
+            Point::new(30.0, 30.0),
+            Point::new(120.0, 90.0),
+            4,
+            100.0,
+            10.0,
+        );
+        let opts = RenderOptions {
+            now_ms: 1000.0,
+            ..Default::default()
+        };
+        let mut misses = 0u32;
+        let mut a = tiny_skia::Pixmap::new(200, 160).unwrap();
+        {
+            let mut hook = |pm: &mut tiny_skia::Pixmap| {
+                misses += 1;
+                pm.data_mut().fill(0);
+            };
+            e.render_active_with_miss_hook(
+                &mut a,
+                Point::new(0.0, 0.0),
+                (200, 160),
+                &opts,
+                &mut hook,
+            );
+        }
+        assert_eq!(misses, 1, "cold render must invoke the miss hook");
+        let mut hook = |_pm: &mut tiny_skia::Pixmap| misses += 1;
+        let mut b = tiny_skia::Pixmap::new(200, 160).unwrap();
+        e.render_active_with_miss_hook(&mut b, Point::new(0.0, 0.0), (200, 160), &opts, &mut hook);
+        assert_eq!(misses, 1, "cache hit must not invoke the miss hook");
+        assert_eq!(a.data(), b.data(), "cache hit copies the complete layer");
+        // Changing the backdrop stamp forces a miss and runs the hook again.
+        e.set_backdrop_stamp(7);
+        let mut hook = |pm: &mut tiny_skia::Pixmap| {
+            misses += 1;
+            pm.data_mut().fill(0);
+        };
+        let mut c = tiny_skia::Pixmap::new(200, 160).unwrap();
+        e.render_active_with_miss_hook(&mut c, Point::new(0.0, 0.0), (200, 160), &opts, &mut hook);
+        assert_eq!(misses, 2);
+    }
+
+    #[test]
+    fn long_freehand_preview_extends_points_in_place() {
+        let mut e = engine(ToolKind::Pen);
+        e.params.auto_shape_enabled = false;
+        e.pointer_down(
+            PointerButton::Left,
+            Point::new(10.0, 10.0),
+            Mods::default(),
+            0.0,
+            &NoScreen,
+        );
+        for i in 1..=40 {
+            e.pointer_move(
+                Point::new(10.0 + i as f32 * 3.0, 10.0 + (i % 5) as f32),
+                Mods::default(),
+                i as f64 * 8.0,
+            );
+        }
+        let ObjectGeometry::Stroke(sd) = &e.preview.as_ref().expect("preview").geometry else {
+            panic!("expected stroke preview");
+        };
+        let smoother_points = e
+            .gesture
+            .as_ref()
+            .and_then(|g| match g {
+                Gesture::Freehand(f) => Some(f.smoother.points()),
+                _ => None,
+            })
+            .expect("freehand gesture");
+        assert_eq!(sd.points.len(), smoother_points.len());
+        assert_eq!(sd.points.len(), 41);
+        assert_eq!(sd.points.as_slice(), smoother_points);
+    }
+
+    #[test]
+    fn pen_pressure_and_tilt_are_recorded_per_sample() {
+        let mut e = engine(ToolKind::Pen);
+        // Light touch at the start of the stroke.
+        e.set_pen_pressure(Some(0.05));
+        e.set_pen_tilt(Some(0.0));
+        e.pointer_down(
+            PointerButton::Left,
+            Point::new(20.0, 40.0),
+            Mods::default(),
+            0.0,
+            &NoScreen,
+        );
+        e.pointer_move(Point::new(40.0, 40.0), Mods::default(), 10.0);
+        // Firm press + full tilt later in the same stroke.
+        e.set_pen_pressure(Some(1.0));
+        e.set_pen_tilt(Some(1.0));
+        e.pointer_move(Point::new(80.0, 40.0), Mods::default(), 20.0);
+        e.pointer_move(Point::new(120.0, 40.0), Mods::default(), 30.0);
+        e.pointer_up(
+            PointerButton::Left,
+            Point::new(120.0, 40.0),
+            Mods::default(),
+            40.0,
+            &NoScreen,
+        );
+        let obj = e
+            .desktop
+            .objects
+            .iter()
+            .find(|o| matches!(o.geometry, ObjectGeometry::Stroke(_)))
+            .expect("stroke committed");
+        let ObjectGeometry::Stroke(s) = &obj.geometry else {
+            unreachable!()
+        };
+        let min = s
+            .points
+            .iter()
+            .map(|p| p.pressure)
+            .fold(f32::INFINITY, f32::min);
+        let max = s.points.iter().map(|p| p.pressure).fold(0.0f32, f32::max);
+        assert!(min < 0.6, "light pressure point stays thin, min={min}");
+        assert!(max > 1.05, "firm tilted point gets bold, max={max}");
+        // Tilt off: the same firm press is thinner without tilt widening.
+        let mut plain = engine(ToolKind::Pen);
+        plain.params.pen_tilt_enabled = false;
+        plain.set_pen_pressure(Some(1.0));
+        plain.set_pen_tilt(Some(1.0));
+        let tilted = e.pen_width_factor();
+        let untilted = plain.pen_width_factor();
+        assert!(tilted > untilted + 0.1, "{tilted} vs {untilted}");
+        // Tablet switches round-trip through settings.
+        let mut settings = AppSettings::default();
+        e.params.pen_eraser_tip = false;
+        e.params.pen_barrel_pan = false;
+        e.params.pen_tilt_enabled = false;
+        e.params.pen_palm_rejection = false;
+        assert!(e.params.apply_to_settings(&mut settings));
+        assert!(!settings.drawing.pen_eraser_tip);
+        assert!(!settings.drawing.pen_barrel_pan);
+        assert!(!settings.drawing.pen_tilt_enabled);
+        assert!(!settings.drawing.pen_palm_rejection);
+    }
+
+    fn left_drag(
+        e: &mut Engine,
+        from: Point,
+        to: Point,
+        steps: u32,
+        t0: f64,
+        dt: f64,
+    ) -> Vec<EngineEvent> {
+        let mut ev = e.pointer_down(PointerButton::Left, from, Mods::default(), t0, &NoScreen);
+        for i in 1..=steps {
+            let t = i as f32 / steps as f32;
+            ev.extend(e.pointer_move(from.lerp(to, t), Mods::default(), t0 + i as f64 * dt));
+        }
+        ev.extend(e.pointer_up(
+            PointerButton::Left,
+            to,
+            Mods::default(),
+            t0 + steps as f64 * dt + 5.0,
+            &NoScreen,
+        ));
+        ev
+    }
+
+    fn click_at(e: &mut Engine, p: Point, t: f64) {
+        e.pointer_down(PointerButton::Left, p, Mods::default(), t, &NoScreen);
+        e.pointer_up(PointerButton::Left, p, Mods::default(), t + 30.0, &NoScreen);
+    }
+
+    fn edit_text(e: &Engine) -> String {
+        e.edit_text_ref().to_string()
+    }
+
+    fn object_text(o: &Object) -> &str {
+        match &o.geometry {
+            ObjectGeometry::Text(t) => &t.text,
+            ObjectGeometry::Sticky(s) => &s.text,
+            other => panic!("expected text-bearing object, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn tap_guard_threshold_scales_with_zoom() {
+        let mut s = AppSettings::default();
+        s.drawing.tool = ToolKind::Pen;
+        s.mouse.tap_guard_enabled = true;
+        s.mouse.tap_guard_distance = 3.0;
+        s.mouse.tap_guard_time_ms = 220;
+        s.mouse.min_point_distance = 0.0;
+        let mut e = Engine::new(&s, test_fonts());
+        e.zoom_at(Point::new(0.0, 0.0), 32.0);
+        assert!((e.desktop.view.zoom - 32.0).abs() < 0.01);
+        // 80 screen px at 32× = 2.5 canvas px: below the old 3-canvas-unit tap
+        // guard (which would discard it), well above the 3 screen-px guard now used.
+        left_drag(
+            &mut e,
+            Point::new(400.0, 400.0),
+            Point::new(480.0, 400.0),
+            4,
+            1000.0,
+            10.0,
+        );
+        assert_eq!(
+            e.desktop.objects.len(),
+            1,
+            "80 screen px at 32× zoom is an intentional stroke, not a tap"
+        );
+        // At zoom 1 a 2 px twitch is still discarded as an accidental tap.
+        let mut e1 = Engine::new(&s, test_fonts());
+        left_drag(
+            &mut e1,
+            Point::new(400.0, 400.0),
+            Point::new(402.0, 400.0),
+            2,
+            1000.0,
+            10.0,
+        );
+        assert!(
+            e1.desktop.objects.is_empty(),
+            "a 2 px tap at zoom 1 is discarded"
+        );
+    }
+
+    #[test]
+    fn shape_minimum_sizes_are_screen_relative() {
+        // 20 screen px at 32× = 0.625 canvas px: previously discarded (< 3 units).
+        let mut e = engine(ToolKind::Rectangle);
+        e.zoom_at(Point::new(100.0, 100.0), 32.0);
+        left_drag(
+            &mut e,
+            Point::new(400.0, 400.0),
+            Point::new(420.0, 420.0),
+            3,
+            1000.0,
+            10.0,
+        );
+        assert_eq!(
+            e.desktop.objects.len(),
+            1,
+            "a 20 px drag at 32× must create a rectangle"
+        );
+        match &e.desktop.objects[0].geometry {
+            ObjectGeometry::Shape(s) => match &s.geometry {
+                ShapeGeometry::Rect(r) => {
+                    assert!((r.w - 20.0 / 32.0).abs() < 0.02, "rect width {r:?}");
+                    assert!((r.h - 20.0 / 32.0).abs() < 0.02, "rect height {r:?}");
+                }
+                other => panic!("unexpected geometry {other:?}"),
+            },
+            other => panic!("unexpected {other:?}"),
+        }
+
+        // Circle: 16 screen px radius → 0.5 canvas px at 32× (old minimum 2).
+        let mut c = engine(ToolKind::Circle);
+        c.zoom_at(Point::new(100.0, 100.0), 32.0);
+        left_drag(
+            &mut c,
+            Point::new(400.0, 400.0),
+            Point::new(416.0, 400.0),
+            3,
+            1000.0,
+            10.0,
+        );
+        assert_eq!(
+            c.desktop.objects.len(),
+            1,
+            "a 16 px radius drag at 32× must create a circle"
+        );
+        match &c.desktop.objects[0].geometry {
+            ObjectGeometry::Shape(s) => match &s.geometry {
+                ShapeGeometry::Circle { radius, .. } => {
+                    assert!((*radius - 0.5).abs() < 0.05, "radius {radius}")
+                }
+                other => panic!("unexpected geometry {other:?}"),
+            },
+            other => panic!("unexpected {other:?}"),
+        }
+
+        // A 1-screen-px drag is still rejected as a tap at any zoom.
+        let mut tiny = engine(ToolKind::Rectangle);
+        tiny.zoom_at(Point::new(100.0, 100.0), 32.0);
+        left_drag(
+            &mut tiny,
+            Point::new(400.0, 400.0),
+            Point::new(401.0, 401.0),
+            2,
+            1000.0,
+            10.0,
+        );
+        assert!(tiny.desktop.objects.is_empty(), "a 1 px drag stays a tap");
+    }
+
+    #[test]
+    fn sticky_ruler_and_smoother_thresholds_follow_zoom() {
+        // Sticky: a 60×40 screen px drag at 4× zoom (15×10 canvas px) is a real
+        // drag now, not silently replaced by the 232×148 default note.
+        let mut e = engine(ToolKind::StickyNote);
+        e.zoom_at(Point::new(0.0, 0.0), 4.0);
+        let ev = left_drag(
+            &mut e,
+            Point::new(400.0, 400.0),
+            Point::new(460.0, 440.0),
+            4,
+            1000.0,
+            10.0,
+        );
+        assert!(
+            ev.iter()
+                .any(|x| matches!(x, EngineEvent::TextEditingChanged(true))),
+            "placing a sticky note starts editing"
+        );
+        e.finish_text_edit(true);
+        match &e.desktop.objects[0].geometry {
+            ObjectGeometry::Sticky(s) => {
+                assert!(
+                    (s.rect.w - 120.0).abs() < 0.01 && (s.rect.h - 80.0).abs() < 0.01,
+                    "dragged sticky size must be used, not the 232×148 default: {:?}",
+                    s.rect
+                );
+            }
+            other => panic!("expected sticky, got {other:?}"),
+        }
+
+        // Ruler: 20 screen px at 32× = 0.625 canvas px is kept (old minimum 4 canvas px).
+        let mut r = engine(ToolKind::Ruler);
+        r.zoom_at(Point::new(0.0, 0.0), 32.0);
+        left_drag(
+            &mut r,
+            Point::new(500.0, 500.0),
+            Point::new(520.0, 500.0),
+            3,
+            1000.0,
+            10.0,
+        );
+        assert_eq!(
+            r.desktop.objects.len(),
+            1,
+            "short on-screen ruler drag must be kept at high zoom"
+        );
+        assert!(matches!(
+            r.desktop.objects[0].geometry,
+            ObjectGeometry::Ruler(_)
+        ));
+
+        // Smoother min_point_distance is a screen distance: 8 px at 16× zoom is
+        // 0.5 canvas px, so samples 8 screen px apart are captured (the old
+        // canvas-unit reading required 128 screen px between samples).
+        let mut s = AppSettings::default();
+        s.drawing.tool = ToolKind::Pen;
+        s.mouse.tap_guard_enabled = false;
+        s.mouse.min_point_distance = 8.0;
+        let mut p = Engine::new(&s, test_fonts());
+        p.zoom_at(Point::new(0.0, 0.0), 16.0);
+        let mut ev = p.pointer_down(
+            PointerButton::Left,
+            Point::new(100.0, 100.0),
+            Mods::default(),
+            1000.0,
+            &NoScreen,
+        );
+        for i in 1..=10 {
+            ev.extend(p.pointer_move(
+                Point::new(100.0 + i as f32 * 8.0, 100.0),
+                Mods::default(),
+                1000.0 + i as f64 * 10.0,
+            ));
+        }
+        ev.extend(p.pointer_up(
+            PointerButton::Left,
+            Point::new(180.0, 100.0),
+            Mods::default(),
+            1200.0,
+            &NoScreen,
+        ));
+        assert_eq!(p.desktop.objects.len(), 1);
+        let count = match &p.desktop.objects[0].geometry {
+            ObjectGeometry::Stroke(s) => s.points.len(),
+            other => panic!("expected stroke, got {other:?}"),
+        };
+        assert!(
+            count >= 8,
+            "8-screen-px samples at 16× zoom should be captured, got {count} points"
+        );
+    }
+
+    #[test]
+    fn ruler_hit_tolerance_stays_constant_on_screen() {
+        let mut e = engine(ToolKind::Ruler);
+        left_drag(
+            &mut e,
+            Point::new(100.0, 200.0),
+            Point::new(400.0, 200.0),
+            6,
+            1000.0,
+            10.0,
+        );
+        assert_eq!(e.desktop.objects.len(), 1);
+        e.set_tool(ToolKind::Select);
+        e.zoom_at(Point::new(0.0, 0.0), 32.0);
+        // 0.4 canvas px below the ruler at 32× = 12.8 screen px → inside the grab zone.
+        let near = e.canvas_to_screen(Point::new(250.0, 200.4));
+        assert_eq!(
+            e.cursor_at(near),
+            CursorHint::Move,
+            "within the screen-space ruler grab radius"
+        );
+        // 1.0 canvas px below at 32× = 32 screen px → outside (the old code used a
+        // fixed 14 canvas-unit radius, i.e. 448 screen px here).
+        let far = e.canvas_to_screen(Point::new(250.0, 201.0));
+        assert_eq!(
+            e.cursor_at(far),
+            CursorHint::Arrow,
+            "well outside the ruler grab radius on screen"
+        );
+    }
+
+    #[test]
+    fn auto_recognized_shapes_are_selectable_on_their_real_outline() {
+        let pts: Vec<Point> = (0..=120)
+            .map(|i| {
+                let a = i as f32 / 120.0 * std::f32::consts::TAU;
+                Point::new(300.0 + 100.0 * a.cos(), 300.0 + 100.0 * a.sin())
+            })
+            .collect();
+        let rec = recognize(&pts).expect("circle recognized");
+        let obj = Object::new(
+            7,
+            ObjectGeometry::Shape(ShapeData {
+                kind: rec.kind,
+                geometry: rec.geometry,
+                width: 4.0,
+                fill: None,
+                corner_radius: rec.corner_radius,
+            }),
+            [255, 255, 255],
+            1.0,
+        );
+        let mut e = engine(ToolKind::Select);
+        e.desktop.objects.push(obj);
+        // Clicking the right edge of the circle selects it.
+        click_at(&mut e, Point::new(399.0, 300.0), 1000.0);
+        assert_eq!(
+            e.desktop.selected,
+            vec![7],
+            "clicking the circle outline must select it"
+        );
+        // A bounding-box corner outside the circle must not hit.
+        click_at(&mut e, Point::new(222.0, 222.0), 2000.0);
+        assert!(
+            e.desktop.selected.is_empty(),
+            "bbox corner outside the circle must not select it"
+        );
+    }
+
+    #[test]
+    fn tool_params_round_trip_and_overlay_toggles_sync_back_to_settings() {
+        let mut settings = AppSettings::default();
+        let mut engine_inst = Engine::new(&settings, test_fonts());
+        assert!(
+            !engine_inst.params.apply_to_settings(&mut settings),
+            "fresh params must not report changes"
+        );
+        let payload_of = |ev: &[EngineEvent]| -> ToolParams {
+            ev.iter()
+                .find_map(|e| match e {
+                    EngineEvent::ParamsChanged(p) => Some((**p).clone()),
+                    _ => None,
+                })
+                .expect("ParamsChanged event with full ToolParams snapshot")
+        };
+
+        // Pen pressure toggle: the event payload carries it and mapping writes it.
+        let pressure = engine_inst.params.pen_pressure_enabled;
+        let ev = engine_inst.toggle_pen_pressure();
+        let payload = payload_of(&ev);
+        assert_ne!(payload.pen_pressure_enabled, pressure);
+        assert_eq!(
+            payload.pen_pressure_enabled,
+            engine_inst.params.pen_pressure_enabled
+        );
+        assert!(payload.apply_to_settings(&mut settings));
+        assert_eq!(
+            settings.drawing.pen_pressure_enabled,
+            engine_inst.params.pen_pressure_enabled
+        );
+        assert!(!engine_inst.params.apply_to_settings(&mut settings));
+
+        // Auto-shape and grid toggles likewise.
+        let auto = engine_inst.params.auto_shape_enabled;
+        let ev = engine_inst.toggle_auto_shape();
+        let payload = payload_of(&ev);
+        assert_ne!(payload.auto_shape_enabled, auto);
+        assert!(payload.apply_to_settings(&mut settings));
+        assert_eq!(
+            settings.drawing.auto_shape_enabled,
+            engine_inst.params.auto_shape_enabled
+        );
+        let grid = engine_inst.params.grid_enabled;
+        let ev = engine_inst.toggle_grid();
+        let payload = payload_of(&ev);
+        assert_ne!(payload.grid_enabled, grid);
+        assert!(payload.apply_to_settings(&mut settings));
+        assert_eq!(
+            settings.drawing.grid_enabled,
+            engine_inst.params.grid_enabled
+        );
+
+        // Tool / colour / size changes from the overlay map back as well.
+        engine_inst.set_color([1, 2, 3]);
+        engine_inst.set_size(33.0);
+        assert!(engine_inst.params.apply_to_settings(&mut settings));
+        assert_eq!(settings.drawing.color, "#010203");
+        assert_eq!(settings.drawing.size, 33.0);
+    }
+
+    #[test]
+    fn undo_after_clear_all_restores_marker_numbering() {
+        let mut e = engine(ToolKind::NumberedMarker);
+        for i in 0..3 {
+            click_at(
+                &mut e,
+                Point::new(100.0 + i as f32 * 80.0, 100.0),
+                i as f64 * 500.0,
+            );
+        }
+        assert_eq!(e.desktop.next_marker, 4);
+        e.clear_all();
+        assert_eq!(e.desktop.next_marker, 1);
+        e.undo();
+        assert_eq!(e.desktop.objects.len(), 3);
+        assert_eq!(
+            e.desktop.next_marker, 4,
+            "undoing Clear all restores the marker counter"
+        );
+        click_at(&mut e, Point::new(400.0, 100.0), 3000.0);
+        let last = match &e.desktop.objects[3].geometry {
+            ObjectGeometry::Marker(m) => m.label.clone(),
+            other => panic!("expected marker, got {other:?}"),
+        };
+        assert_eq!(last, "4", "markers restored by undo keep unique numbers");
+    }
+
+    #[test]
+    fn imported_sessions_keep_the_wide_zoom_range_and_reject_out_of_range() {
+        let mut e = engine(ToolKind::Pen);
+        let mut data = e.export_session("zoom", 1);
+        data.desktop.zoom = 40.0;
+        data.desktop.offset_x = 123.0;
+        data.desktop.offset_y = -45.0;
+        e.import_session(&data).unwrap();
+        assert!(
+            (e.desktop.view.zoom - 40.0).abs() < 1e-4,
+            "zoom must not be clamped to 8.0: {}",
+            e.desktop.view.zoom
+        );
+        assert!((e.desktop.view.offset.x - 123.0).abs() < 1e-4);
+
+        let mut far = e.export_session("far", 2);
+        far.desktop.zoom = 0.02;
+        e.import_session(&far).unwrap();
+        assert!(
+            (e.desktop.view.zoom - 0.02).abs() < 1e-6,
+            "zoom below the old 0.25 floor is preserved"
+        );
+
+        let mut invalid = e.export_session("bad", 3);
+        invalid.panel.zoom = 101.0;
+        let err = e.import_session(&invalid).unwrap_err();
+        assert!(err.contains("zoom"), "{err}");
+    }
+
+    #[test]
+    fn exported_sessions_are_always_valid_and_round_trip() {
+        let mut e = engine(ToolKind::Pen);
+        e.apply_dsl("rect 10,10 100x60\ncircle 200,200 r=40\nellipse 300,200 rx=50 ry=20\n")
+            .unwrap();
+        e.zoom_at(Point::new(10.0, 10.0), 3.0);
+        e.pan_by(12.0, -7.0);
+        let out = e.export_session("roundtrip", 42);
+        assert!(
+            crate::session::validate_session(&out).is_ok(),
+            "{:?}",
+            crate::session::validate_session(&out)
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::session::SessionStore::new(dir.path());
+        let meta = store.save_named(&out).unwrap();
+        let loaded = store.load(&meta.path).unwrap();
+        assert_eq!(loaded, out);
+        e.import_session(&loaded).unwrap();
+        assert_eq!(e.desktop.objects.len(), 3);
+    }
+
+    #[test]
+    fn engine_enforces_object_point_and_text_budgets() {
+        // --- Object budget -------------------------------------------------
+        let mut e = engine(ToolKind::Pen);
+        e.desktop.objects = (1..=MAX_CANVAS_OBJECTS as u64)
+            .map(|id| {
+                Object::new(
+                    id,
+                    ObjectGeometry::Ruler(RulerData {
+                        start: Point::new(0.0, 0.0),
+                        end: Point::new(1.0, 0.0),
+                    }),
+                    [255, 255, 255],
+                    1.0,
+                )
+            })
+            .collect();
+        e.desktop.next_id = MAX_CANVAS_OBJECTS as u64 + 1;
+        let ev = left_drag(
+            &mut e,
+            Point::new(50.0, 50.0),
+            Point::new(150.0, 50.0),
+            3,
+            1000.0,
+            10.0,
+        );
+        assert_eq!(
+            e.desktop.objects.len(),
+            MAX_CANVAS_OBJECTS,
+            "no object may be added beyond the budget"
+        );
+        assert!(
+            ev.iter()
+                .any(|x| matches!(x, EngineEvent::Toast(m) if m.contains("Canvas is full"))),
+            "the user gets an explicit toast instead of silent loss"
+        );
+        let err = e.apply_dsl("rect 0,0 5x5").unwrap_err();
+        assert!(err.contains("Not enough room"), "{err}");
+        let ev = e.insert_shape(ShapeKind::Star, Point::new(100.0, 100.0), 80.0);
+        assert!(ev
+            .iter()
+            .any(|x| matches!(x, EngineEvent::Toast(m) if m.contains("Canvas is full"))));
+        assert_eq!(e.desktop.objects.len(), MAX_CANVAS_OBJECTS);
+
+        // --- Point budget --------------------------------------------------
+        let mut p = engine(ToolKind::Pen);
+        let full = vec![StrokePoint::new(0.0, 0.0, 1.0); MAX_STROKE_POINTS];
+        let strokes = MAX_CANVAS_POINTS / MAX_STROKE_POINTS;
+        p.desktop.objects = (0..strokes as u64)
+            .map(|i| {
+                Object::new(
+                    i + 1,
+                    ObjectGeometry::Stroke(StrokeData {
+                        kind: FreehandKind::Pen,
+                        points: full.clone(),
+                        width: 4.0,
+                        tip: TipShape::Round,
+                        speed_sensitive: false,
+                        seed: 1,
+                    }),
+                    [255, 255, 255],
+                    1.0,
+                )
+            })
+            .collect();
+        p.desktop.next_id = strokes as u64 + 1;
+        let ev = left_drag(
+            &mut p,
+            Point::new(50.0, 50.0),
+            Point::new(150.0, 50.0),
+            3,
+            1000.0,
+            10.0,
+        );
+        assert_eq!(
+            p.desktop.objects.len(),
+            strokes,
+            "a stroke is refused once the canvas point budget is exhausted"
+        );
+        assert!(
+            ev.iter().any(
+                |x| matches!(x, EngineEvent::Toast(m) if m.contains("Too many stroke points"))
+            ),
+            "explicit toast for the point budget"
+        );
+
+        // Smooth growth is capped: a stroke near the per-stroke cap is left alone.
+        let mut sm = engine(ToolKind::Pen);
+        let many = vec![StrokePoint::new(0.0, 0.0, 1.0); MAX_STROKE_POINTS / 2 + 10];
+        sm.desktop.objects = vec![Object::new(
+            1,
+            ObjectGeometry::Stroke(StrokeData {
+                kind: FreehandKind::Pen,
+                points: many.clone(),
+                width: 4.0,
+                tip: TipShape::Round,
+                speed_sensitive: false,
+                seed: 1,
+            }),
+            [255, 255, 255],
+            1.0,
+        )];
+        sm.desktop.selected = vec![1];
+        sm.apply_selection_action(SelectionAction::Smooth);
+        match &sm.desktop.objects[0].geometry {
+            ObjectGeometry::Stroke(s) => assert_eq!(
+                s.points.len(),
+                many.len(),
+                "Smooth must not exceed the per-stroke point cap"
+            ),
+            other => panic!("expected stroke, got {other:?}"),
+        }
+        // A small stroke is still smoothed.
+        let small = vec![StrokePoint::new(0.0, 0.0, 1.0); 20];
+        sm.desktop.objects[0] = Object::new(
+            1,
+            ObjectGeometry::Stroke(StrokeData {
+                kind: FreehandKind::Pen,
+                points: small,
+                width: 4.0,
+                tip: TipShape::Round,
+                speed_sensitive: false,
+                seed: 1,
+            }),
+            [255, 255, 255],
+            1.0,
+        );
+        sm.apply_selection_action(SelectionAction::Smooth);
+        match &sm.desktop.objects[0].geometry {
+            ObjectGeometry::Stroke(s) => assert_eq!(s.points.len(), 40),
+            other => panic!("expected stroke, got {other:?}"),
+        }
+
+        // --- Text budget: per object --------------------------------------
+        let mut t = engine(ToolKind::Text);
+        click_at(&mut t, Point::new(100.0, 100.0), 1000.0);
+        assert!(t.is_text_editing());
+        if let Some(text) = t.edit_object_text_mut() {
+            text.push_str(&"a".repeat(MAX_TEXT_BYTES));
+        }
+        t.text_input_char('b');
+        assert_eq!(
+            edit_text(&t).len(),
+            MAX_TEXT_BYTES,
+            "typing stops at the per-object text limit"
+        );
+        t.text_input_key(0x0D);
+        assert_eq!(
+            edit_text(&t).len(),
+            MAX_TEXT_BYTES,
+            "line breaks also count toward the text budget"
+        );
+        t.finish_text_edit(true);
+
+        // --- Text budget: per canvas --------------------------------------
+        let mut tc = engine(ToolKind::Text);
+        tc.desktop.objects = (1..=5)
+            .map(|id| {
+                Object::new(
+                    id,
+                    ObjectGeometry::Text(TextData {
+                        position: Point::new(0.0, 0.0),
+                        text: "x".repeat(MAX_TEXT_BYTES),
+                        font_family: "Segoe UI".into(),
+                        size: 20.0,
+                        bold: false,
+                        align: TextAlign::Left,
+                        stretch_x: 1.0,
+                        layout_size: [10.0, 20.0],
+                    }),
+                    [255, 255, 255],
+                    1.0,
+                )
+            })
+            .collect();
+        tc.desktop.next_id = 6;
+        click_at(&mut tc, Point::new(1000.0, 1000.0), 1000.0);
+        assert!(tc.is_text_editing());
+        tc.text_input_char('a');
+        tc.text_input_char('b');
+        assert_eq!(
+            edit_text(&tc),
+            "",
+            "the canvas text budget blocks input in a new object"
+        );
+        tc.finish_text_edit(true);
+        assert_eq!(tc.desktop.objects.len(), 5, "empty new text is discarded");
+    }
+
+    #[test]
+    fn text_and_sticky_editing_are_grapheme_aware_and_navigable() {
+        // Text object: Backspace removes whole grapheme clusters.
+        let mut e = engine(ToolKind::Text);
+        click_at(&mut e, Point::new(100.0, 100.0), 1000.0);
+        for ch in "e\u{0301}x".chars() {
+            e.text_input_char(ch);
+        }
+        assert_eq!(edit_text(&e), "e\u{0301}x");
+        e.text_input_key(0x08);
+        assert_eq!(edit_text(&e), "e\u{0301}");
+        e.text_input_key(0x08);
+        assert_eq!(
+            edit_text(&e),
+            "",
+            "base character and combining mark are removed together"
+        );
+        let family = "a👨\u{200D}👩\u{200D}👧";
+        for ch in family.chars() {
+            e.text_input_char(ch);
+        }
+        assert_eq!(edit_text(&e), family);
+        e.text_input_key(0x25); // left moves over the whole ZWJ cluster
+        e.text_input_key(0x08); // removes 'a' only
+        assert_eq!(edit_text(&e), "👨\u{200D}👩\u{200D}👧");
+        e.finish_text_edit(true);
+
+        // Sticky note: typing, arrows, Home/End, Delete and Backspace work at the caret.
+        let mut s = engine(ToolKind::StickyNote);
+        let ev = left_drag(
+            &mut s,
+            Point::new(100.0, 100.0),
+            Point::new(300.0, 220.0),
+            4,
+            1000.0,
+            10.0,
+        );
+        assert!(ev
+            .iter()
+            .any(|x| matches!(x, EngineEvent::TextEditingChanged(true))));
+        for ch in "abc".chars() {
+            s.text_input_char(ch);
+        }
+        s.text_input_key(0x25); // left → before 'c'
+        s.text_input_char('X');
+        assert_eq!(edit_text(&s), "abXc");
+        s.text_input_key(0x24); // Home
+        s.text_input_char('>');
+        assert_eq!(edit_text(&s), ">abXc");
+        s.text_input_key(0x23); // End
+        s.text_input_key(0x08); // backspace removes 'c'
+        assert_eq!(edit_text(&s), ">abX");
+        s.text_input_key(0x24); // Home
+        s.text_input_key(0x2E); // Delete removes '>'
+        assert_eq!(edit_text(&s), "abX");
+        s.text_input_key(0x27); // right → after 'a'
+        let (caret, _) = s.caret_visual().expect("caret visible in sticky");
+        let rect = match &s.desktop.objects[0].geometry {
+            ObjectGeometry::Sticky(sd) => sd.rect,
+            other => panic!("expected sticky, got {other:?}"),
+        };
+        let a_w = s.fonts().line_width("a", "Segoe UI", 16.0, false);
+        assert!(
+            (caret.x - (rect.x + 14.0 + a_w)).abs() < 1.2,
+            "sticky caret x after 'a': {caret:?}"
+        );
+        assert!(
+            (caret.y - (rect.y + 14.0 * 0.85)).abs() < 0.5,
+            "sticky caret sits on the first line: {caret:?}"
+        );
+        s.finish_text_edit(true);
+        assert_eq!(object_text(&s.desktop.objects[0]), "abX");
+
+        // Caret on a second logical line of a sticky note.
+        let mut m = engine(ToolKind::StickyNote);
+        left_drag(
+            &mut m,
+            Point::new(100.0, 100.0),
+            Point::new(300.0, 220.0),
+            4,
+            1000.0,
+            10.0,
+        );
+        for ch in "ab\ncd".chars() {
+            if ch == '\n' {
+                m.text_input_key(0x0D);
+            } else {
+                m.text_input_char(ch);
+            }
+        }
+        assert_eq!(edit_text(&m), "ab\ncd");
+        let (caret2, height2) = m.caret_visual().expect("caret visible on line 2");
+        let m_rect = match &m.desktop.objects[0].geometry {
+            ObjectGeometry::Sticky(sd) => sd.rect,
+            other => panic!("expected sticky, got {other:?}"),
+        };
+        let line_h = 16.0 * 1.34;
+        let cd_w = m.fonts().line_width("cd", "Segoe UI", 16.0, false);
+        assert!(
+            (caret2.y - (m_rect.y + 14.0 * 0.85 + line_h)).abs() < 0.5,
+            "caret y on the second line: {caret2:?}"
+        );
+        assert!(
+            (caret2.x - (m_rect.x + 14.0 + cd_w)).abs() < 1.2,
+            "caret x at the end of line 2: {caret2:?}"
+        );
+        assert!(height2 > 10.0);
+        // Up-arrow-free navigation: Backspace at the end of line 2, then Home moves to line 2 start.
+        m.text_input_key(0x08);
+        assert_eq!(edit_text(&m), "ab\nc");
+        m.text_input_key(0x24);
+        m.text_input_char('>');
+        assert_eq!(edit_text(&m), "ab\n>c");
+        m.finish_text_edit(true);
+        assert_eq!(object_text(&m.desktop.objects[0]), "ab\n>c");
+    }
+
+    #[test]
+    fn preview_spotlight_renders_under_annotations_in_render_active() {
+        let mut e = engine(ToolKind::Rectangle);
+        e.desktop.objects.push(Object::new(
+            1,
+            ObjectGeometry::Shape(ShapeData {
+                kind: ShapeKind::Rectangle,
+                geometry: ShapeGeometry::Rect(Rect::from_xywh(100.0, 100.0, 100.0, 100.0)),
+                width: 0.0,
+                fill: Some([255, 0, 0]),
+                corner_radius: 0.0,
+            }),
+            [255, 0, 0],
+            1.0,
+        ));
+        e.set_tool(ToolKind::Spotlight);
+        e.pointer_down(
+            PointerButton::Left,
+            Point::new(80.0, 80.0),
+            Mods::default(),
+            1000.0,
+            &NoScreen,
+        );
+        e.pointer_move(Point::new(240.0, 240.0), Mods::default(), 1010.0);
+        assert!(matches!(
+            e.preview.as_ref().map(|p| &p.geometry),
+            Some(ObjectGeometry::Spotlight(_))
+        ));
+        let mut pm = tiny_skia::Pixmap::new(320, 320).unwrap();
+        let opts = RenderOptions {
+            now_ms: 1020.0,
+            show_interaction_ui: false,
+            allow_grid: false,
+            grid_light: true,
+            caret_visible: false,
+            accent: [10, 132, 255],
+        };
+        e.render_active(&mut pm, Point::new(0.0, 0.0), (320, 320), &opts);
+        let px = |x: u32, y: u32| {
+            let i = ((y * 320 + x) * 4) as usize;
+            [
+                pm.data()[i],
+                pm.data()[i + 1],
+                pm.data()[i + 2],
+                pm.data()[i + 3],
+            ]
+        };
+        let inside = px(150, 150);
+        assert!(
+            inside[0] > 240 && inside[3] == 255,
+            "annotation inside the live spotlight hole must stay visible: {inside:?}"
+        );
+        assert_eq!(
+            px(90, 150)[3],
+            0,
+            "background inside the preview hole is clear"
+        );
+        assert!(px(10, 10)[3] > 100, "outside the preview hole is dimmed");
+        assert!(
+            e.preview.is_some(),
+            "rendering must not consume the live preview"
+        );
+        e.pointer_up(
+            PointerButton::Left,
+            Point::new(240.0, 240.0),
+            Mods::default(),
+            1030.0,
+            &NoScreen,
+        );
+        assert_eq!(e.desktop.objects.len(), 2, "spotlight committed");
+    }
+}
+
+#[cfg(test)]
+mod dirty_protocol_tests {
+    use super::*;
+
+    struct NoScreen;
+    impl ScreenAccess for NoScreen {}
+
+    fn engine() -> Engine {
+        let mut settings = AppSettings::default();
+        settings.drawing.tool = ToolKind::Pen;
+        settings.drawing.auto_shape_enabled = false;
+        let fonts = Arc::new(FontStore::new());
+        fonts.preload();
+        let mut e = Engine::new(&settings, fonts);
+        e.params.auto_shape_enabled = false;
+        e.params.tap_guard_enabled = false;
+        e
+    }
+
+    fn fill_white(pm: &mut tiny_skia::Pixmap) {
+        for px in pm.data_mut().chunks_exact_mut(4) {
+            px.copy_from_slice(&[246, 247, 249, 255]);
+        }
+    }
+
+    #[test]
+    fn dirty_rect_cache_hit_matches_full_render_and_stays_partial() {
+        let opts = RenderOptions {
+            now_ms: 1000.0,
+            show_interaction_ui: false,
+            allow_grid: true,
+            grid_light: true,
+            caret_visible: false,
+            accent: [10, 132, 255],
+        };
+        let mut e = engine();
+        let mut a = tiny_skia::Pixmap::new(400, 300).unwrap();
+        e.render_active_tracked(&mut a, Point::new(0.0, 0.0), (400, 300), &opts, fill_white);
+        e.pointer_down(
+            PointerButton::Left,
+            Point::new(60.0, 80.0),
+            Mods::default(),
+            1000.0,
+            &NoScreen,
+        );
+        for i in 1..=30 {
+            e.pointer_move(
+                Point::new(60.0 + i as f32 * 6.0, 80.0 + (i as f32 * 0.4).sin() * 35.0),
+                Mods::default(),
+                1000.0 + i as f64 * 8.0,
+            );
+        }
+        let (_, first) =
+            e.render_active_tracked(&mut a, Point::new(0.0, 0.0), (400, 300), &opts, fill_white);
+        assert!(!first.is_empty());
+        let first_stats = e.last_render_stats();
+        assert!(
+            first_stats.cache_hit && !first_stats.full_redraw,
+            "preview overlay draws over the warm committed cache without a full copy: {first_stats:?}"
+        );
+        assert!(first_stats.copy_us >= 0.0 && first_stats.overlay_us >= 0.0);
+
+        for i in 31..=60 {
+            e.pointer_move(
+                Point::new(60.0 + i as f32 * 4.2, 80.0 + (i as f32 * 0.4).sin() * 35.0),
+                Mods::default(),
+                1000.0 + i as f64 * 8.0,
+            );
+        }
+        let (_, second) =
+            e.render_active_tracked(&mut a, Point::new(0.0, 0.0), (400, 300), &opts, fill_white);
+        let stats = e.last_render_stats();
+        assert!(
+            stats.cache_hit,
+            "second preview frame should hit the committed cache"
+        );
+        assert!(
+            !stats.full_redraw,
+            "preview-only change must not redraw the whole surface"
+        );
+        let full = IntRect::from_size(400, 300);
+        assert!(
+            !second.is_empty(),
+            "moved preview produces a dirty rectangle"
+        );
+        assert!(
+            second.pixel_count() < full.pixel_count() / 2,
+            "dirty box stays partial: {second:?}"
+        );
+        assert!(second == first.union(&second) || second.pixel_count() <= first.pixel_count() * 3);
+
+        // Replaying the same pointer sequence into a cold engine + single full
+        // render must produce pixel-identical output to the dirty-updated target.
+        let mut f = engine();
+        f.pointer_down(
+            PointerButton::Left,
+            Point::new(60.0, 80.0),
+            Mods::default(),
+            1000.0,
+            &NoScreen,
+        );
+        for i in 1..=30 {
+            f.pointer_move(
+                Point::new(60.0 + i as f32 * 6.0, 80.0 + (i as f32 * 0.4).sin() * 35.0),
+                Mods::default(),
+                1000.0 + i as f64 * 8.0,
+            );
+        }
+        for i in 31..=60 {
+            f.pointer_move(
+                Point::new(60.0 + i as f32 * 4.2, 80.0 + (i as f32 * 0.4).sin() * 35.0),
+                Mods::default(),
+                1000.0 + i as f64 * 8.0,
+            );
+        }
+        let mut b = tiny_skia::Pixmap::new(400, 300).unwrap();
+        f.render_active_tracked(&mut b, Point::new(0.0, 0.0), (400, 300), &opts, fill_white);
+        assert_eq!(
+            a.data(),
+            b.data(),
+            "dirty-rect frame must equal a fresh full render"
+        );
+    }
+
+    #[test]
+    fn revisions_advance_for_live_and_committed_scene_edits() {
+        let mut e = engine();
+        let rev0 = e.desktop.revision;
+        e.pointer_down(
+            PointerButton::Left,
+            Point::new(40.0, 40.0),
+            Mods::default(),
+            0.0,
+            &NoScreen,
+        );
+        e.pointer_move(Point::new(160.0, 90.0), Mods::default(), 16.0);
+        e.pointer_up(
+            PointerButton::Left,
+            Point::new(160.0, 90.0),
+            Mods::default(),
+            32.0,
+            &NoScreen,
+        );
+        let rev1 = e.desktop.revision;
+        assert!(rev1 > rev0, "committed stroke bumps the canvas revision");
+        // Preview movement must not bump the committed revision (cache stays warm).
+        e.pointer_down(
+            PointerButton::Left,
+            Point::new(80.0, 140.0),
+            Mods::default(),
+            100.0,
+            &NoScreen,
+        );
+        e.pointer_move(Point::new(200.0, 170.0), Mods::default(), 116.0);
+        assert_eq!(
+            e.desktop.revision, rev1,
+            "live preview alone keeps revision stable"
+        );
+        e.pointer_cancel();
+        assert!(!e.undo().is_empty());
+        assert!(e.desktop.revision > rev1, "undo bumps revision");
+        // trim_caches drops derived caches but keeps scene geometry/history.
+        e.trim_caches();
+        assert!(e.scene_cache.is_none());
+        assert!(e.spatial.borrow().is_none());
+    }
+}

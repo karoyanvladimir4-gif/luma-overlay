@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-hotkey-reports"
+description = "Enables the hotkey_reports command without any pre-configured scope."
+commands.allow = ["hotkey_reports"]
+
+[[permission]]
+identifier = "deny-hotkey-reports"
+description = "Denies the hotkey_reports command without any pre-configured scope."
+commands.deny = ["hotkey_reports"]

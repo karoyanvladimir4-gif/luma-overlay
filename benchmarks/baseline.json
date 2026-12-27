@@ -1,0 +1,32 @@
+{
+  "dsl.parse_shapes(~498 shapes)": {
+    "median_us": 110.9
+  },
+  "swizzle.1080p full (1920x1080)": {
+    "median_us": 810.9
+  },
+  "swizzle.4k full (3840x2160)": {
+    "median_us": 4594.6
+  },
+  "swizzle.1080p dirty preview rect": {
+    "median_us": 16.7
+  },
+  "render.scene 240 objects 1080p": {
+    "median_us": 11453.7
+  },
+  "engine.cache_hit 240obj + preview 1080p": {
+    "median_us": 112.8
+  },
+  "render.long_stroke 10k points 1080p": {
+    "median_us": 10851.3
+  },
+  "export.render_and_encode 1080p PNG": {
+    "median_us": 33961
+  },
+  "export.render_and_encode 1080p JPEG": {
+    "median_us": 82286.9
+  },
+  "history.record 200 snapshots (bounded)": {
+    "median_us": 86.9
+  }
+}

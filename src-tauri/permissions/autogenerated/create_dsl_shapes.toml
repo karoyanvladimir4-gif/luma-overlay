@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-create-dsl-shapes"
+description = "Enables the create_dsl_shapes command without any pre-configured scope."
+commands.allow = ["create_dsl_shapes"]
+
+[[permission]]
+identifier = "deny-create-dsl-shapes"
+description = "Denies the create_dsl_shapes command without any pre-configured scope."
+commands.deny = ["create_dsl_shapes"]

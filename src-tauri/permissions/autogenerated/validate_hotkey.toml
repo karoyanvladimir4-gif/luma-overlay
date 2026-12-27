@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-validate-hotkey"
+description = "Enables the validate_hotkey command without any pre-configured scope."
+commands.allow = ["validate_hotkey"]
+
+[[permission]]
+identifier = "deny-validate-hotkey"
+description = "Denies the validate_hotkey command without any pre-configured scope."
+commands.deny = ["validate_hotkey"]

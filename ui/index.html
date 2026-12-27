@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="light dark" />
+    <title>Luma Overlay</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <div id="app" aria-hidden="false">
+      <div id="shell">
+        <aside id="sidebar" aria-label="Primary navigation">
+          <div class="brand" data-tauri-drag-region>
+            <span class="brand-mark" id="brand-mark"></span>
+            <span class="brand-text">
+              <span class="brand-name">Luma</span>
+              <span class="brand-sub">Overlay</span>
+            </span>
+          </div>
+          <nav id="nav" class="nav"></nav>
+          <div class="sidebar-foot" id="sidebar-foot"></div>
+        </aside>
+        <section id="main">
+          <header id="titlebar" data-tauri-drag-region>
+            <div class="titlebar-left" id="titlebar-left" data-tauri-drag-region></div>
+            <div class="titlebar-right">
+              <button id="save-indicator" class="save-indicator" type="button" hidden title="Unsaved changes — click to save now" aria-label="Save settings now"><span class="save-dot"></span></button>
+              <span id="settings-search-count" class="settings-search-count" hidden></span>
+              <input id="settings-search" class="settings-search" type="search" placeholder="Search this page…" aria-label="Search this page" autocomplete="off" spellcheck="false" />
+              <button id="settings-search-clear" class="win-btn" type="button" title="Clear search" aria-label="Clear search" hidden>×</button>
+              <button class="win-btn" id="win-max" type="button"></button>
+              <button class="win-btn" id="win-min" title="Minimize" aria-label="Minimize"></button>
+              <button class="win-btn win-close" id="win-close" title="Close" aria-label="Close"></button>
+            </div>
+          </header>
+          <main id="view" class="view" tabindex="-1"></main>
+        </section>
+      </div>
+      <div id="sr-announcer" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
+      <div id="toasts" class="toast-stack" aria-live="polite"></div>
+      <div id="modal-root"></div>
+    </div>
+    <script src="icons.js"></script>
+    <script src="core.js"></script>
+    <script src="app.js"></script>
+  </body>
+</html>

@@ -1,0 +1,47 @@
+# cargo-deny policy for Luma Overlay.
+# Run: cargo deny --manifest-path src-tauri/Cargo.toml check
+[graph]
+targets = ["x86_64-pc-windows-msvc"]
+all-features = false
+
+[advisories]
+version = 2
+yanked = "deny"
+# Policy note (PKG-15): ttf-parser 0.25.1 (pulled in by fontdue/fontdb) is
+# flagged as "unmaintained" in RUSTSEC-2026-0192 with no fixed upgrade
+# available. It only parses locally installed system fonts; the risk is
+# accepted until fontdue/fontdb support a maintained release. The advisory is
+# acknowledged explicitly here instead of being silently ignored.
+ignore = [
+    "RUSTSEC-2026-0192",
+]
+
+[licenses]
+version = 2
+confidence-threshold = 0.93
+# Permissive licenses + MPL-2.0 (weak copyleft, see THIRD_PARTY_NOTICES.md).
+# Alternative LGPL/GPL options in OR-expressions are not selected.
+allow = [
+    "MIT",
+    "MIT-0",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "Zlib",
+    "0BSD",
+    "CC0-1.0",
+    "Unlicense",
+    "Unicode-3.0",
+    "MPL-2.0",
+]
+exceptions = []
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+highlight = "all"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

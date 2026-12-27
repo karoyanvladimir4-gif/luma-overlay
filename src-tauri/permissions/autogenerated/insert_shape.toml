@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-insert-shape"
+description = "Enables the insert_shape command without any pre-configured scope."
+commands.allow = ["insert_shape"]
+
+[[permission]]
+identifier = "deny-insert-shape"
+description = "Denies the insert_shape command without any pre-configured scope."
+commands.deny = ["insert_shape"]

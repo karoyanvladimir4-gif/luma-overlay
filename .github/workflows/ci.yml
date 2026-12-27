@@ -1,0 +1,215 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # Fast feedback for the installer/updater/uninstaller crate (no binaries built).
+  setup-tools:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Rust toolchain (rust-toolchain.toml)
+        run: rustup show
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+
+      - name: setup-tools formatting
+        run: cargo fmt -p luma-setup-tools --check
+
+      - name: setup-tools clippy (-D warnings, default features)
+        run: cargo clippy -p luma-setup-tools --all-targets --locked -- -D warnings
+
+      - name: setup-tools clippy (-D warnings, test-hooks feature)
+        run: cargo clippy -p luma-setup-tools --all-targets --features test-hooks --locked -- -D warnings
+
+      - name: setup-tools tests (default features)
+        run: cargo test -p luma-setup-tools --locked
+
+      - name: setup-tools tests (test-hooks feature)
+        run: cargo test -p luma-setup-tools --features test-hooks --locked
+
+      - name: Dependency policy for setup-tools
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+
+      - name: cargo-deny (setup-tools)
+        run: cargo deny --manifest-path setup-tools/Cargo.toml check
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Rust toolchain (rust-toolchain.toml)
+        run: rustup show
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "24"
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+
+      - name: Formatting
+        run: cargo fmt --manifest-path src-tauri/Cargo.toml --check
+
+      - name: Check all targets
+        run: cargo check --manifest-path src-tauri/Cargo.toml --all-targets --locked
+
+      - name: Clippy (-D warnings)
+        run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets --locked -- -D warnings
+
+      - name: Rust tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml --all-targets --locked
+
+      - name: Benchmarks compile
+        run: cargo bench --manifest-path src-tauri/Cargo.toml --bench core_bench --no-run --locked
+
+      - name: Benchmark regression gate (>20% median regression fails)
+        shell: pwsh
+        env:
+          BENCH_JSON: "1"
+        run: |
+          cargo bench --manifest-path src-tauri/Cargo.toml --bench core_bench --locked > bench.log 2>&1
+          if ($LASTEXITCODE -ne 0) { Get-Content bench.log -Tail 80; exit $LASTEXITCODE }
+          node scripts/bench-check.cjs bench.log --baseline benchmarks/baseline.json --tolerance 0.20
+
+      - name: Soak smoke test (bounded engine + hotkey stress)
+        run: |
+          node --check scripts/bench-check.cjs
+          cargo test --manifest-path src-tauri/Cargo.toml --test soak --locked
+
+      - name: JS syntax and unit tests
+        run: |
+          node --check ui/app.js
+          node --test "ui/tests/*.test.cjs"
+
+      - name: Localization audit (key parity, placeholders, literal strings)
+        run: node scripts/audit-i18n.cjs
+
+      - name: Dependency policy (licenses, bans, sources, advisories)
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny,cargo-audit
+
+      - name: cargo-deny
+        run: cargo deny --manifest-path src-tauri/Cargo.toml check
+
+      - name: cargo-audit (informational; Windows target graph is enforced by cargo-deny)
+        run: cargo audit --file Cargo.lock
+
+      - name: License notices (full texts, before embedding into installer payload)
+        run: node scripts/generate-third-party-notices.cjs
+
+      - name: Build release + NSIS installer (pinned CLI)
+        run: npx --yes @tauri-apps/cli@2.13.1 build --ci
+
+      - name: Copy real Tauri outputs into dist/ (versioned names, fail if missing)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $version = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          $cargoVersion = (Select-String -Path src-tauri/Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+          if ($version -ne $cargoVersion) { throw "Version mismatch: tauri.conf.json=$version Cargo.toml=$cargoVersion" }
+          $portable = "target/release/luma-overlay.exe"
+          $nsis = "target/release/bundle/nsis/Luma Overlay_${version}_x64-setup.exe"
+          if (-not (Test-Path -LiteralPath $portable)) { throw "Missing Tauri output: $portable" }
+          if (-not (Test-Path -LiteralPath $nsis)) { throw "Missing Tauri output: $nsis" }
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          # Remove stale versioned outputs from earlier versions.
+          Get-ChildItem dist -Filter "Luma-Overlay-*" -File -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -notmatch [Regex]::Escape($version) } |
+            Remove-Item -Force
+          Copy-Item -LiteralPath $portable -Destination "dist/Luma-Overlay-$version.exe" -Force
+          Copy-Item -LiteralPath $nsis -Destination "dist/Luma-Overlay-$version-Setup-x64.exe" -Force
+          "LUMA_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Build setup-tools distribution (dev/test-hooks build, regenerates payload.lpk + UPDATE.exe)
+        shell: pwsh
+        run: pwsh -NoProfile -File scripts/build-distribution.ps1 -SkipAppBuild -Version $env:LUMA_VERSION
+
+      - name: setup-tools E2E tests (signed manifests, sandbox, rollback, uninstall)
+        shell: pwsh
+        run: node scripts/test-setup-tools.cjs
+
+      - name: setup-tools GUI tests (real windows, screenshots, cancellation state)
+        shell: pwsh
+        run: pwsh -NoProfile -File scripts/test-setup-gui.ps1
+
+      - name: Real WebView2 E2E smoke
+        shell: pwsh
+        run: node scripts/e2e-smoke.cjs "dist/Luma-Overlay-$env:LUMA_VERSION.exe"
+
+      - name: Portable smoke (--version, --selfcheck) in a unique temp directory
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $dir = Join-Path $env:RUNNER_TEMP ("luma-ci-portable-" + [Guid]::NewGuid().ToString("N"))
+          if (Test-Path -LiteralPath $dir) { throw "Temp path already exists: $dir" }
+          New-Item -ItemType Directory -Path $dir -ErrorAction Stop | Out-Null
+          try {
+            $exe = Join-Path $dir "luma-overlay.exe"
+            Copy-Item -LiteralPath "dist/Luma-Overlay-$env:LUMA_VERSION.exe" -Destination $exe -Force
+            & $exe --version
+            if ($LASTEXITCODE -ne 0) { throw "portable --version failed with $LASTEXITCODE" }
+            & $exe --selfcheck
+            if ($LASTEXITCODE -ne 0) { throw "selfcheck failed with $LASTEXITCODE" }
+          } finally {
+            $item = Get-Item -LiteralPath $dir -Force -ErrorAction SilentlyContinue
+            if ($item -and (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -eq 0)) {
+              Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
+            }
+          }
+
+      - name: SBOM for app + setup-tools + artifact hashes (same job as the build)
+        run: node scripts/generate-sbom.cjs --dist dist
+
+      - name: SHA-256 manifest and publishable file check
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $exes = Get-ChildItem dist -File | Where-Object { $_.Name -match '^Luma-Overlay-.*\.exe$' -or $_.Name -in @('INSTALL.exe','UPDATE.exe','UNINSTALL.exe') } | Sort-Object Name
+          foreach ($required in @("dist/INSTALL.exe","dist/UPDATE.exe","dist/UNINSTALL.exe","dist/Luma-Overlay-$env:LUMA_VERSION.exe","dist/Luma-Overlay-$env:LUMA_VERSION-Setup-x64.exe")) {
+            if (-not (Test-Path -LiteralPath $required)) { throw "Missing artifact: $required" }
+          }
+          $lines = $exes | ForEach-Object {
+            "$((Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant())  $($_.Name)"
+          }
+          $lines | Set-Content dist/SHA256SUMS.txt -Encoding ASCII
+          Get-Content dist/SHA256SUMS.txt
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: luma-overlay-windows-x64
+          if-no-files-found: error
+          path: |
+            dist/INSTALL.exe
+            dist/UPDATE.exe
+            dist/UNINSTALL.exe
+            dist/Luma-Overlay-${{ env.LUMA_VERSION }}.exe
+            dist/Luma-Overlay-${{ env.LUMA_VERSION }}-Setup-x64.exe
+            dist/SHA256SUMS.txt
+            dist/sbom.cdx.json
+            dist/LICENSE
+            dist/THIRD_PARTY_NOTICES.md

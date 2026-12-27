@@ -1,0 +1,66 @@
+[package]
+name = "luma-setup-tools"
+version = "1.2.1"
+description = "Standalone installer, updater and uninstaller for Luma Overlay"
+authors = ["Luma"]
+license = "MIT"
+edition = "2021"
+rust-version = "1.77"
+build = "build.rs"
+
+[lib]
+name = "luma_setup_tools"
+path = "src/lib.rs"
+
+[[bin]]
+name = "install_app"
+path = "src/bin/install_app.rs"
+
+[[bin]]
+name = "update_app"
+path = "src/bin/update_app.rs"
+
+[[bin]]
+name = "uninstall_app"
+path = "src/bin/uninstall_app.rs"
+
+[[bin]]
+name = "payload_builder"
+path = "src/bin/payload_builder.rs"
+
+[features]
+default = []
+# Enables the CLI test hooks (`--sandbox`, `--result`) and relaxes the
+# Authenticode requirement when no signer thumbprint is pinned. Local/CI test
+# builds use this feature; release builds MUST NOT enable it.
+test-hooks = []
+
+[dependencies]
+tiny-skia = "0.11"
+fontdue = "0.9"
+directories = "6"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Cryptography",
+    "Win32_Security_WinTrust",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Dwm",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Shell",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_HiDpi",
+    "Win32_System_Com",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_SystemInformation",
+    "Win32_Storage_FileSystem",
+    "Win32_Networking_WinHttp",
+] }

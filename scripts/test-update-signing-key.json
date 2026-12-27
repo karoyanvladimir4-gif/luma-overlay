@@ -1,0 +1,6 @@
+{
+  "note": "TEST KEY ONLY - public in the repository and used exclusively by the local test suite and development builds. The release workflow MUST provide a private production key via secrets (UPDATE_SIGNING_PRIVATE_KEY_HEX / LUMA_UPDATE_PUBLIC_KEY_HEX) and fails without it.",
+  "algorithm": "ed25519",
+  "public_key_hex": "79321d41525bacb7390ae4b943d9999612870a12c3033a47e85f56bd118af511",
+  "private_seed_hex": "9c6d401381d7b0d6a78824305d8cb7f1dadb04d00b6202ce9fd5019d18866760"
+}

@@ -1,0 +1,249 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      confirm_tag:
+        description: "Must equal the checked-out tag (v<version>); release workflows only run on release tags"
+        type: string
+        required: true
+      sign:
+        description: "Kept for backwards compatibility; signing is mandatory and fail-closed"
+        type: boolean
+        default: true
+
+# Read-only by default. Only the separate `publish` job gets contents: write.
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  TAURI_CLI: "@tauri-apps/cli@2.13.1"
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Rust toolchain
+        run: rustup show
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "24"
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+
+      - name: Validate release tag == application version (PKG-17)
+        id: version
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $version = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          $cargoVersion = (Select-String -Path src-tauri/Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+          if ($version -ne $cargoVersion) { throw "Version mismatch: tauri.conf.json=$version src-tauri/Cargo.toml=$cargoVersion" }
+          $expectedRef = "refs/tags/v$version"
+          if ($env:GITHUB_REF -ne $expectedRef) {
+            throw "Release must run on tag $expectedRef, got $($env:GITHUB_REF). workflow_dispatch must be dispatched on the release tag."
+          }
+          if ("${{ github.event_name }}" -eq "workflow_dispatch" -and "${{ inputs.confirm_tag }}" -ne "v$version") {
+            throw "workflow_dispatch input confirm_tag ('${{ inputs.confirm_tag }}') must equal v$version"
+          }
+          "LUMA_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Release version: $version (tag $expectedRef)"
+
+      - name: Format, lint and test
+        run: |
+          cargo fmt --manifest-path src-tauri/Cargo.toml --check
+          cargo fmt -p luma-setup-tools --check
+          cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets --locked -- -D warnings
+          cargo clippy -p luma-setup-tools --all-targets --locked -- -D warnings
+          cargo test --manifest-path src-tauri/Cargo.toml --all-targets --locked
+          cargo test -p luma-setup-tools --locked
+          node --check ui/app.js
+          node --test "ui/tests/*.test.cjs"
+
+      - name: Policy checks
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny,cargo-audit
+
+      - name: cargo-deny (application + setup-tools)
+        run: |
+          cargo deny --manifest-path src-tauri/Cargo.toml check
+          cargo deny --manifest-path setup-tools/Cargo.toml check
+
+      - name: License notices with full license texts (embedded into payload.lpk)
+        run: node scripts/generate-third-party-notices.cjs
+
+      - name: Build release + NSIS installer (pinned CLI, locked)
+        run: npx --yes $env:TAURI_CLI build --ci
+
+      - name: Import code-signing certificate (password never on a command line)
+        shell: pwsh
+        env:
+          WINDOWS_CERTIFICATE_BASE64: ${{ secrets.WINDOWS_CERTIFICATE_BASE64 }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          if (-not $env:WINDOWS_CERTIFICATE_BASE64 -or -not $env:WINDOWS_CERTIFICATE_PASSWORD) {
+            throw "Signing is mandatory: secrets WINDOWS_CERTIFICATE_BASE64 and WINDOWS_CERTIFICATE_PASSWORD must be configured."
+          }
+          $pfx = Join-Path $env:RUNNER_TEMP ("luma-codesign-" + [Guid]::NewGuid().ToString("N") + ".pfx")
+          try {
+            [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_CERTIFICATE_BASE64))
+            $secure = ConvertTo-SecureString $env:WINDOWS_CERTIFICATE_PASSWORD -AsPlainText -Force
+            $cert = Import-PfxCertificate -FilePath $pfx -CertStoreLocation Cert:\CurrentUser\My -Password $secure
+            if (-not $cert -or -not $cert.Thumbprint) { throw "Failed to import code-signing certificate" }
+            "SIGN_THUMBPRINT=$($cert.Thumbprint)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            "LUMA_EXPECTED_SIGNER_SHA1=$($cert.Thumbprint)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            Write-Host "Imported signing certificate $($cert.Thumbprint) ($($cert.Subject))"
+          } finally {
+            if (Test-Path -LiteralPath $pfx) { Remove-Item -LiteralPath $pfx -Force -ErrorAction SilentlyContinue }
+          }
+
+      - name: Sign portable app and NSIS setup, copy Tauri outputs into dist
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $version = $env:LUMA_VERSION
+          $thumb = $env:SIGN_THUMBPRINT
+          if (-not $thumb) { throw "SIGN_THUMBPRINT missing" }
+          $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Recurse -Filter signtool.exe |
+            Where-Object { $_.FullName -match '\\x64\\' } | Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $signtool) { throw "signtool.exe not found" }
+          function Sign-AndVerify([string]$Path) {
+            & $signtool.FullName sign /sha1 $thumb /fd SHA256 /tr "https://timestamp.digicert.com" /td SHA256 $Path
+            if ($LASTEXITCODE -ne 0) { throw "Signing failed for $Path" }
+            $sig = Get-AuthenticodeSignature -LiteralPath $Path
+            if ($sig.Status -ne "Valid") { throw "Signature not valid for $Path`: $($sig.Status)" }
+            if ($sig.SignerCertificate.Thumbprint.ToUpperInvariant() -ne $thumb.ToUpperInvariant()) { throw "Unexpected signer for $Path" }
+          }
+          $portable = "target/release/luma-overlay.exe"
+          $nsis = "target/release/bundle/nsis/Luma Overlay_${version}_x64-setup.exe"
+          if (-not (Test-Path -LiteralPath $portable)) { throw "Missing Tauri output: $portable" }
+          if (-not (Test-Path -LiteralPath $nsis)) { throw "Missing Tauri output: $nsis" }
+          # Sign the app BEFORE payload.lpk embeds it, then publish the signed copy.
+          Sign-AndVerify $portable
+          Sign-AndVerify $nsis
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item -LiteralPath $portable -Destination "dist/Luma-Overlay-$version.exe" -Force
+          Copy-Item -LiteralPath $nsis -Destination "dist/Luma-Overlay-$version-Setup-x64.exe" -Force
+
+      - name: Build setup-tools release (signing chain UNINSTALL -> payload -> UPDATE -> INSTALL, signed latest.json)
+        shell: pwsh
+        env:
+          LUMA_UPDATE_PUBLIC_KEY_HEX: ${{ secrets.LUMA_UPDATE_PUBLIC_KEY_HEX }}
+          LUMA_UPDATE_SIGNING_KEY: ${{ secrets.LUMA_UPDATE_SIGNING_KEY }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          if (-not $env:LUMA_UPDATE_PUBLIC_KEY_HEX) { throw "Secret LUMA_UPDATE_PUBLIC_KEY_HEX is required" }
+          if (-not $env:LUMA_UPDATE_SIGNING_KEY) { throw "Secret LUMA_UPDATE_SIGNING_KEY is required" }
+          if (-not $env:LUMA_EXPECTED_SIGNER_SHA1 -or -not $env:SIGN_THUMBPRINT) { throw "Signing certificate was not imported" }
+          pwsh -NoProfile -File scripts/build-distribution.ps1 -SkipAppBuild -Release -RequireSigning -SignThumbprint $env:SIGN_THUMBPRINT -Version $env:LUMA_VERSION
+
+      - name: SBOM with artifact SHA-256 hashes (kept in dist/, never deleted)
+        run: node scripts/generate-sbom.cjs --dist dist
+
+      - name: Refresh SHA-256 manifest, verify every EXE is Authenticode-signed, sign checksums/SBOM (fail-closed)
+        shell: pwsh
+        env:
+          LUMA_UPDATE_SIGNING_KEY: ${{ secrets.LUMA_UPDATE_SIGNING_KEY }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $exes = Get-ChildItem dist -File | Where-Object { $_.Extension -ieq ".exe" } | Sort-Object Name
+          $required = @("INSTALL.exe", "UPDATE.exe", "UNINSTALL.exe", "Luma-Overlay-$env:LUMA_VERSION.exe", "Luma-Overlay-$env:LUMA_VERSION-Setup-x64.exe")
+          foreach ($r in $required) {
+            if (-not ($exes | Where-Object { $_.Name -eq $r })) { throw "Missing required release artifact: dist/$r" }
+          }
+          foreach ($e in $exes) {
+            $sig = Get-AuthenticodeSignature -LiteralPath $e.FullName
+            if ($sig.Status -ne "Valid") { throw "Artifact $($e.Name) is not validly Authenticode-signed: $($sig.Status)" }
+            if ($sig.SignerCertificate.Thumbprint.ToUpperInvariant() -ne $env:SIGN_THUMBPRINT.ToUpperInvariant()) { throw "Unexpected signer for $($e.Name)" }
+          }
+          $lines = $exes | ForEach-Object {
+            "$((Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant())  $($_.Name)"
+          }
+          $lines | Set-Content dist/SHA256SUMS.txt -Encoding ASCII
+          Get-Content dist/SHA256SUMS.txt
+          # Ed25519 detached signatures over the final checksum list and SBOM.
+          $builder = "target/nested/release/payload_builder.exe"
+          if (-not (Test-Path -LiteralPath $builder)) { throw "payload_builder not found at $builder" }
+          foreach ($f in @("dist/SHA256SUMS.txt", "dist/sbom.cdx.json")) {
+            & $builder sign-file --file $f --key-hex $env:LUMA_UPDATE_SIGNING_KEY
+            if ($LASTEXITCODE -ne 0) { throw "sign-file failed for $f" }
+          }
+
+      - name: Remove code-signing certificate from the runner store
+        if: always()
+        shell: pwsh
+        run: |
+          if ($env:SIGN_THUMBPRINT) {
+            Get-ChildItem Cert:\CurrentUser\My | Where-Object { $_.Thumbprint -eq $env:SIGN_THUMBPRINT } |
+              Remove-Item -Force -ErrorAction SilentlyContinue
+          }
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: luma-overlay-release
+          if-no-files-found: error
+          path: |
+            dist/INSTALL.exe
+            dist/UPDATE.exe
+            dist/UNINSTALL.exe
+            dist/Luma-Overlay-${{ env.LUMA_VERSION }}.exe
+            dist/Luma-Overlay-${{ env.LUMA_VERSION }}-Setup-x64.exe
+            dist/Luma-Overlay-${{ env.LUMA_VERSION }}.lpk
+            dist/latest.json
+            dist/SHA256SUMS.txt
+            dist/SHA256SUMS.txt.sig
+            dist/sbom.cdx.json
+            dist/sbom.cdx.json.sig
+            dist/LICENSE
+            dist/THIRD_PARTY_NOTICES.md
+
+  publish:
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 10
+    environment: release
+    permissions:
+      contents: write
+    env:
+      LUMA_VERSION: ${{ needs.build.outputs.version }}
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: luma-overlay-release
+          path: dist
+
+      - name: Publish GitHub release assets
+        uses: softprops/action-gh-release@c95fe1489396fe8a9eb87c0abf8aa5b2ef267fda # v2.2.1
+        with:
+          fail_on_unmatched_files: true
+          files: |
+            dist/INSTALL.exe
+            dist/UPDATE.exe
+            dist/UNINSTALL.exe
+            dist/Luma-Overlay-${{ env.LUMA_VERSION }}.exe
+            dist/Luma-Overlay-${{ env.LUMA_VERSION }}-Setup-x64.exe
+            dist/Luma-Overlay-${{ env.LUMA_VERSION }}.lpk
+            dist/latest.json
+            dist/SHA256SUMS.txt
+            dist/SHA256SUMS.txt.sig
+            dist/sbom.cdx.json
+            dist/sbom.cdx.json.sig
+            dist/LICENSE
+            dist/THIRD_PARTY_NOTICES.md

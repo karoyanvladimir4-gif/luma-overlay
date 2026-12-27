@@ -1,0 +1,22 @@
+# Rust build directories
+/target/
+/src-tauri/target/
+/setup-tools/target/
+
+# Generated installers, release artifacts, SBOM and checksums
+/dist/
+
+# Local test evidence, screenshots and audit reports
+/reports/
+
+# Local agent tooling and design-tool metadata
+/.opencode/
+/.impeccable/
+
+# Build/test scratch files
+*.pdb
+*.log
+*.tmp
+*.bak
+.DS_Store
+Thumbs.db
