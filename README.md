@@ -12,7 +12,7 @@ A native Windows drawing overlay written in Rust. Press a hotkey, annotate any a
 ![Rust 1.100.1](https://img.shields.io/badge/Rust-1.100.1%20pinned-f74c00?style=flat-square&logo=rust&logoColor=white)
 ![UI: Tauri 2 / WebView2](https://img.shields.io/badge/UI-Tauri%202%20%2F%20WebView2-24C8DB?style=flat-square)
 ![License: MIT](https://img.shields.io/badge/license-MIT-2ea44f?style=flat-square)
-![Tests: 449 passing](https://img.shields.io/badge/tests-449%20passing-2ea44f?style=flat-square)
+![Tests: 455 passing](https://img.shields.io/badge/tests-455%20passing-2ea44f?style=flat-square)
 
 <img src="docs/screenshots/overview-light.png" alt="Luma Overlay settings window — Draft Light theme" width="920">
 
@@ -73,12 +73,13 @@ The interface is built around a **Draft Light** idea: mineral paper, porcelain c
 
 - Light, dark, system and fully custom themes with WCAG-checked accent contrast.
 - 11 pages: Overview, General, Language, Overlay, Drawing, Mouse & Touchpad, Hotkeys, Appearance, Performance, Export and Advanced.
-- **13 languages** — English, Հայերեն, Русский, Deutsch, Français, Español, Italiano, Português, Polski, Türkçe, 简体中文, 日本語, 한국어 — with 880 keys per locale and instant switching.
+- **13 languages** — English, Հայերեն, Русский, Deutsch, Français, Español, Italiano, Português, Polski, Türkçe, 简体中文, 日本語, 한국어 — with 885 keys per locale and instant switching.
 - **Command Palette** (`Ctrl+K`): 74 commands with fuzzy search and history.
 - Four-step first-run wizard (language, activation key, autostart, cheat sheet), live diagnostics, 7-point self-check and tray controls.
 
 ### Native where it matters
 
+- **Three live performance profiles** — Energy saver (30 fps animation cap, lightest laser/effects, trimmed caches, faster idle memory release), Balanced (target FPS with adaptive quality) and Maximum performance (display refresh rate up to 300 fps, full effects, denser laser trail); switching and persistence need no restart.
 - **Win32 layered windows** — `UpdateLayeredWindowIndirect` with dirty rectangles; WebView2 is used only for the settings window and is released when closed to tray.
 - **Layered `SceneCache`** — a long-lived base layer plus objects layer, revision-based invalidation, LRU caches bounded by bytes, incremental live-stroke building.
 - **AVX2 / SSE2 pixel paths** with a scalar fallback for swizzle and backdrop fill, tested for equivalence.
@@ -188,7 +189,7 @@ Settings changes are written atomically (`write_atomic`: unique temp file, `sync
 
 Luma is a small product with a deliberately serious engineering backbone:
 
-- **449 Rust tests passing** (375 unit + 6 backdrop + 4 contracts + 46 flows + 1 golden + 7 property + 1 short soak + 9 tablet; one long soak is `ignored` by default), plus **24 + 24 setup-tools tests**, **52 Node UI tests**, and an i18n audit over 880 keys × 13 locales.
+- **455 Rust tests passing** (381 unit + 6 backdrop + 4 contracts + 46 flows + 1 golden + 7 property + 1 short soak + 9 tablet; one long soak is `ignored` by default), plus **24 + 24 setup-tools tests**, **52 Node UI tests**, and an i18n audit over 885 keys × 13 locales.
 - **Golden-image, property/fuzz, soak and fault tests**, plus a real-WebView2 E2E smoke and a GDI/USER handle leak check.
 - **Performance gate:** `benchmarks/baseline.json` + `scripts/bench-check.cjs` fail CI on a median regression above 20 %. On the reference machine a dirty swizzle is ≈ 16.7 µs vs 810.9 µs full-frame, and a cached frame with 240 objects is ≈ 112.8 µs vs 11.45 ms for a full scene render.
 - **CI** runs formatting, `clippy -D warnings`, Rust tests, benchmark gate, soak, JS tests, i18n audit, `cargo-deny`, `cargo-audit`, Tauri build, setup-tools E2E/GUI tests, portable `--selfcheck`, SBOM and artifact checks.

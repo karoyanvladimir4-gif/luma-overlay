@@ -10,12 +10,12 @@
 |---|---|
 | `cargo fmt --manifest-path src-tauri/Cargo.toml --check` | PASS |
 | `cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets --locked -- -D warnings` | PASS, 0 предупреждений |
-| `cargo test --manifest-path src-tauri/Cargo.toml --all-targets --locked` | PASS: **449 passed, 0 failed, 1 ignored** (длинный soak) |
+| `cargo test --manifest-path src-tauri/Cargo.toml --all-targets --locked` | PASS: **455 passed, 0 failed, 1 ignored** (длинный soak) |
 | `cargo test -p luma-setup-tools --locked` | PASS: 24 теста |
 | `cargo test -p luma-setup-tools --features test-hooks --locked` | PASS: 24 теста |
 | `node --check ui/app.js` | PASS |
 | `node --test "ui/tests/*.test.cjs"` | PASS: 52 теста |
-| `node scripts/audit-i18n.cjs` | PASS: 880 ключей × 13 локалей, 0 пропусков/битых строк |
+| `node scripts/audit-i18n.cjs` | PASS: 885 ключей × 13 локалей, 0 пропусков/битых строк |
 | `cargo deny --manifest-path src-tauri/Cargo.toml check` | PASS (лицензии, запреты, источники, advisories) |
 | `cargo deny --manifest-path setup-tools/Cargo.toml check` | PASS |
 | `cargo audit --file Cargo.lock` | выполняется в CI как информационный шаг |
@@ -23,7 +23,7 @@
 
 ### 1.2. Rust-тесты приложения (`luma-overlay`)
 
-- **375 модульных тестов** (`src-tauri/src/**`): рендер и слоистый `SceneCache`, dirty-rect, SIMD swizzle/fill (AVX2/SSE2/scalar equivalence), пространственный индекс, LRU-кэши, `perf`, `memory` (trim при давлении и простое), `tablet` (декодирование давления/наклона/флагов пера, palm rejection), геометрия, объекты, история с бюджетом памяти, smooth-штрих, текст/раскладка, иконки, экспорт, хоткеи (chord/state/manager/actions, адаптивный watchdog), настройки (миграция v1→v2, `sanitize`), атомарное хранилище и бэкапы, сессии `.luma`, CLI, self-check, i18n, конфигурация окон.
+- **381 модульных тестов** (`src-tauri/src/**`): рендер и слоистый `SceneCache`, dirty-rect, SIMD swizzle/fill (AVX2/SSE2/scalar equivalence), пространственный индекс, LRU-кэши, `perf`, `memory` (trim при давлении и простое), `tablet` (декодирование давления/наклона/флагов пера, palm rejection), геометрия, объекты, история с бюджетом памяти, smooth-штрих, текст/раскладка, иконки, экспорт, хоткеи (chord/state/manager/actions, адаптивный watchdog), настройки (миграция v1→v2, `sanitize`), атомарное хранилище и бэкапы, сессии `.luma`, CLI, self-check, i18n, конфигурация окон.
 - **`tests/flows.rs`** — 46 интеграционных сценариев движка и контроллера: рисование, фигуры, текст, стикеры, маркеры, spotlight, undo/redo, сессии и восстановление, DSL, экспорт, память истории, быстрые действия.
 - **`tests/backdrop.rs`** — 6 тестов фона: прозрачность 0–100 %, Paper `#FFFFFF`, все режимы, сохранение фона при кэше, сброс кэша при смене настроек, политика режимов мыши.
 - **`tests/tablet.rs`** — 9 тестов планшета: давление в каждой точке штриха, наклон, перевёрнутый ластик, боковая кнопка, palm rejection, связность Windows Ink-констант в runtime, сохранение настроек.
@@ -41,7 +41,7 @@
 ### 1.4. UI и локализация
 
 - `ui/tests/*.test.cjs` — 52 Node-теста: контракты разметки/доступности, темы и контраст, i18n-бэкенд (перевод составных сообщений Rust и шаблонов), поведение UI-функций, устойчивость к данным.
-- `scripts/audit-i18n.cjs` — паритет 880 ключей во всех 13 локалях, плейсхолдеры, HTML-теги, краевые пробелы, битые символы (`U+FFFD`), отсутствие непереведённых литералов и атрибутов в `index.html`.
+- `scripts/audit-i18n.cjs` — паритет 885 ключей во всех 13 локалях, плейсхолдеры, HTML-теги, краевые пробелы, битые символы (`U+FFFD`), отсутствие непереведённых литералов и атрибутов в `index.html`.
 - `scripts/audit-ui.cjs` — запуск реального portable-exe с изолированным профилем WebView2, обход всех 11 страниц (горизонтальный overflow, объём контента), проверка языков (ru/hy и все 13), записи хоткеев, self-check, экспорта, сессий, палитры, узкого окна 480 px, утечек английских строк и ошибок консоли/CSP. Последний прогон: **0 находок**; скриншоты и `audit-evidence.json` пишутся в `reports/audit-ui/` (каталог в `.gitignore`).
 
 ### 1.5. E2E и ресурсы

@@ -7,11 +7,71 @@
 //! ring buffers, so `snapshot()` never allocates or re-sorts on the hot path
 //! (state is rebuilt on drags/sliders).
 
+use crate::config::settings::PerformanceMode;
 use serde::Serialize;
 use std::collections::VecDeque;
 
 const SAMPLE_CAP: usize = 240;
 const RING_MS: f64 = 1000.0;
+
+/// Resolved active-overlay performance profile for one settings snapshot.
+/// Pure and cheap to build so the runtime and tests can derive the exact
+/// cadence/quality policy from `(mode, target_fps, display refresh)`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PerformanceProfile {
+    pub mode: PerformanceMode,
+    /// Effective redraw and animation cadence (frames per second).
+    pub fps: f64,
+    /// Always-on cosmetic reduction (energy saver).
+    pub reduced_effects: bool,
+    /// The adaptive frame-time governor is allowed to engage.
+    pub adaptive_governor: bool,
+    /// Frame-time governor may coalesce purely cosmetic animation frames.
+    pub coalesce_cosmetic_when_slow: bool,
+    /// Next frame is paced from completion instead of start (energy saver).
+    pub pace_after_completion: bool,
+    pub laser_max_points: usize,
+    pub laser_min_step_px: f32,
+    pub laser_fade_buckets: usize,
+    pub idle_release_ms: f64,
+}
+
+impl PerformanceProfile {
+    /// Cosmetic effects are reduced either permanently (energy saver) or while
+    /// the adaptive governor is engaged (balanced / max quality trimming).
+    pub fn effects_reduced(self, adaptive_reduced: bool) -> bool {
+        self.reduced_effects || (self.adaptive_governor && adaptive_reduced)
+    }
+
+    /// Purely cosmetic animation frames are coalesced only in balanced mode
+    /// while the adaptive governor is active.
+    pub fn coalesces_cosmetic(self, adaptive_reduced: bool) -> bool {
+        self.coalesce_cosmetic_when_slow && adaptive_reduced
+    }
+}
+
+/// Resolve a performance profile from the user settings and the primary
+/// display's current refresh rate (invalid values fall back to 60 Hz).
+pub fn performance_profile(
+    mode: PerformanceMode,
+    target_fps: u32,
+    refresh_hz: u32,
+) -> PerformanceProfile {
+    PerformanceProfile {
+        mode,
+        fps: mode
+            .effective_fps(target_fps, refresh_hz)
+            .clamp(15.0, 300.0),
+        reduced_effects: mode.reduces_effects(),
+        adaptive_governor: mode.adaptive_governor(),
+        coalesce_cosmetic_when_slow: mode.coalesces_cosmetic_when_slow(),
+        pace_after_completion: mode.paces_after_completion(),
+        laser_max_points: mode.laser_max_points(),
+        laser_min_step_px: mode.laser_min_step_px(),
+        laser_fade_buckets: mode.laser_fade_buckets(),
+        idle_release_ms: mode.idle_release_ms(),
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Default)]
 pub struct PerfSnapshot {
@@ -287,6 +347,43 @@ mod tests {
         assert_eq!(t.stroke_sorted.len(), SAMPLE_CAP);
         assert_eq!(s.stroke_p50_ms, 379.0);
         assert_eq!(s.stroke_p95_ms, 487.0);
+    }
+
+    #[test]
+    fn performance_profiles_differ_in_cadence_quality_and_memory_policy() {
+        use crate::config::settings::PerformanceMode::*;
+        let energy = performance_profile(EnergySaver, 120, 144);
+        let balanced = performance_profile(Balanced, 120, 144);
+        let max = performance_profile(MaxPerformance, 120, 144);
+        assert_eq!(energy.fps, 30.0);
+        assert_eq!(balanced.fps, 120.0);
+        assert_eq!(max.fps, 144.0, "max mode follows a faster display");
+        assert!(energy.reduced_effects && !balanced.reduced_effects && !max.reduced_effects);
+        assert!(!energy.adaptive_governor && balanced.adaptive_governor && max.adaptive_governor);
+        assert!(balanced.coalesces_cosmetic(true));
+        assert!(!energy.coalesces_cosmetic(true));
+        assert!(
+            !max.coalesces_cosmetic(true),
+            "max never drops animation frames"
+        );
+        assert!(energy.pace_after_completion && !balanced.pace_after_completion);
+        assert!(energy.laser_max_points < balanced.laser_max_points);
+        assert!(balanced.laser_max_points < max.laser_max_points);
+        assert!(energy.laser_min_step_px > balanced.laser_min_step_px);
+        assert!(energy.laser_fade_buckets < balanced.laser_fade_buckets);
+        assert!(balanced.laser_fade_buckets < max.laser_fade_buckets);
+        assert!(energy.idle_release_ms < balanced.idle_release_ms);
+        assert!(energy.effects_reduced(false));
+        assert!(!balanced.effects_reduced(false));
+        assert!(balanced.effects_reduced(true));
+        assert!(max.effects_reduced(true));
+        // Max mode lifts the default 60 fps cap to a 144 Hz display, while on a
+        // 60 Hz display it never exceeds the physical refresh rate.
+        assert_eq!(performance_profile(MaxPerformance, 60, 60).fps, 60.0);
+        assert_eq!(performance_profile(Balanced, 60, 144).fps, 60.0);
+        assert_eq!(performance_profile(EnergySaver, 300, 60).fps, 30.0);
+        // Garbage refresh rates fall back to 60 Hz.
+        assert_eq!(performance_profile(MaxPerformance, 60, 0).fps, 60.0);
     }
 
     #[test]

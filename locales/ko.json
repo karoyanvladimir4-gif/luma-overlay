@@ -878,5 +878,10 @@
   "The desktop canvas has an invalid marker counter ({value})": "데스크톱 캔버스의 마커 카운터가 잘못되었습니다({value})",
   "The panel canvas has an invalid marker counter ({value})": "패널 캔버스의 마커 카운터가 잘못되었습니다({value})",
   "Session contains an invalid object (#{id}) in the desktop canvas": "세션의 데스크톱 캔버스에 잘못된 개체(#{id})가 있습니다",
-  "Session contains an invalid object (#{id}) in the panel canvas": "세션의 패널 캔버스에 잘못된 개체(#{id})가 있습니다"
+  "Session contains an invalid object (#{id}) in the panel canvas": "세션의 패널 캔버스에 잘못된 개체(#{id})가 있습니다",
+  "Performance mode": "성능 모드",
+  "Balances animation smoothness against CPU, GPU and battery use while the overlay is active. Changes apply immediately.": "오버레이가 활성화된 동안 애니메이션 부드러움과 CPU, GPU, 배터리 사용량의 균형을 맞춥니다. 변경 사항은 즉시 적용됩니다.",
+  "Energy saver": "전력 절약",
+  "Balanced": "균형",
+  "Maximum performance": "최대 성능"
 }

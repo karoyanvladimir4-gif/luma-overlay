@@ -878,5 +878,10 @@
   "The desktop canvas has an invalid marker counter ({value})": "El lienzo Escritorio tiene un contador de marcadores no válido ({value})",
   "The panel canvas has an invalid marker counter ({value})": "El lienzo Panel tiene un contador de marcadores no válido ({value})",
   "Session contains an invalid object (#{id}) in the desktop canvas": "La sesión contiene un objeto no válido (#{id}) en el lienzo Escritorio",
-  "Session contains an invalid object (#{id}) in the panel canvas": "La sesión contiene un objeto no válido (#{id}) en el lienzo Panel"
+  "Session contains an invalid object (#{id}) in the panel canvas": "La sesión contiene un objeto no válido (#{id}) en el lienzo Panel",
+  "Performance mode": "Modo de rendimiento",
+  "Balances animation smoothness against CPU, GPU and battery use while the overlay is active. Changes apply immediately.": "Equilibra la fluidez de la animación con el uso de CPU, GPU y batería mientras la superposición está activa. Los cambios se aplican al instante.",
+  "Energy saver": "Ahorro de energía",
+  "Balanced": "Equilibrado",
+  "Maximum performance": "Máximo rendimiento"
 }

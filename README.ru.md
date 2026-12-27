@@ -16,7 +16,7 @@
 - **Рендер.** Слоистый `SceneCache` (`base` + `objects_layer` + композит), dirty-rect презентация через `UpdateLayeredWindowIndirect`/`prcDirty`, AVX2/SSE2 swizzle и заливка, revision-счётчик сцены, пространственный индекс, LRU-кэши по байтам, инкрементальный smooth-путь и предпросмотр spotlight без отключения кэша.
 - **Win32 и память.** Цикл оверлея на `MsgWaitForMultipleObjectsEx` с дедлайнами (без `WM_TIMER`), `SetWinEventHook` для цели Above-app, адаптивный watchdog хоткеев, кэш курсоров, prewarm pixmap/DIB и текстовых layout'ов, освобождение тёплых буферов через 10 минут простоя и при нехватке памяти.
 - **Надёжность и поставка.** Атомарная запись настроек с `MoveFileExW(REPLACE_EXISTING | WRITE_THROUGH)` и повторами, ротация трёх резервных копий, подписанный срок действия манифеста обновления (Ed25519, `not_after_unix_ms`), golden-image/property/soak/fault-тесты, бенчмарки с CI-порогом 20 %.
-- **Локализация.** 13 языков, **880 ключей** в каждом, включая серверные сообщения Rust и подсказки; проверка `node scripts/audit-i18n.cjs` запускается в CI.
+- **Локализация.** 13 языков, **885 ключей** в каждом, включая серверные сообщения Rust и подсказки; проверка `node scripts/audit-i18n.cjs` запускается в CI.
 - **Документация.** [docs/CHANGELOG.md](docs/CHANGELOG.md), [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/TESTING.md](docs/TESTING.md), [docs/HARDWARE_MATRIX.md](docs/HARDWARE_MATRIX.md), [docs/RELEASE_CHECKLIST.md](docs/RELEASE_CHECKLIST.md).
 
 Архив изменений 1.2.0 и 1.0.x — в [docs/CHANGELOG.md](docs/CHANGELOG.md).
@@ -44,6 +44,7 @@
 - **Отображение:** Fullscreen (все мониторы / основной / выбранный), **Above app** (слежение за окном-целью, деактивация при сворачивании/закрытии), **Floating panel** (перемещение, resize, прозрачность, закрепление, собственный холст).
 - **Фон:** Transparent / Dim / Paper / Custom (любой цвет и пресеты), точная прозрачность 0–100 %.
 - **Пять режимов мыши:** Draw, Selective (клики по пустым местам проходят в приложение под слоем), Click-through, Interactive, Locked; панель инструментов всегда кликабельна.
+- **Режимы производительности:** «Энергосбережение» (потолок 30 fps, облегчённые эффекты и след лазера, урезанные кэши, быстрое освобождение памяти), «Сбалансированный» (целевой FPS и адаптивное качество) и «Максимальная производительность» (частота дисплея до 300 fps, полные эффекты, более плотный след лазера). Переключение и сохранение — без перезапуска.
 - **Инструменты:** Pen, Pencil, Brush (скорость влияет на толщину), Highlighter, Marker, Eraser; фигуры Line, Arrow, Double arrow, Rectangle, Rounded rectangle, Circle, Ellipse, Triangle, Polygon (3–12 сторон), Freeform; Text (шрифт/размер/жирный/выравнивание, многострочный); Sticky notes; Numbered markers; Laser pointer; Spotlight; Ruler & measure; Colour picker (GDI); Screenshot region.
 - **Редактирование:** Select/Move/Resize/Rotate, рамка выделения, Copy/Paste (в т.ч. между холстами), Duplicate, Delete, Select all, Clear all, Undo/Redo с бюджетом памяти; зум 50–400 % (Ctrl+колесо, средняя кнопка — панорама); сглаживание ввода и tap guard для тачпада.
 - **Быстрые действия на панели:** flyout с ползунком размера шрифта (8–300 px) и 24 командами одним кликом (жирный, выравнивание, давление пера, авто-фигуры, привязка к сетке, сглаживание, выделить всё, дублировать, удалить, порядок, копировать/вставить, зум, сброс вида, ориентация панели, смена фона, сохранить сессию, копировать рисунок в буфер); горизонтальные кнопки `A−`/`A+`. Отключается в `Appearance → Overlay toolbar`.
@@ -55,7 +56,7 @@
 - **11 страниц настроек:** Overview, General, Language, Overlay, Drawing, Mouse & Touchpad, Hotkeys, Appearance, Performance, Export, Advanced.
 - **Command Palette (`Ctrl+K`):** 74 команд — переходы по разделам, действия, инструменты, режимы мыши, языки; нечёткий поиск, история, управление `↑`/`↓`/`Enter`/`Esc`.
 - **Мастер первого запуска** (4 шага, пропускаемый): язык → режим активации и запись клавиши → автозапуск → шпаргалка и кнопка «Начать рисование». Повторно открывается через `General → Setup wizard` или `--wizard`.
-- **Локализация на 13 языков:** English (`en`), Հայերեն (`hy`), Русский (`ru`), Deutsch (`de`), Français (`fr`), Español (`es`), Italiano (`it`), Português (`pt`), Polski (`pl`), Türkçe (`tr`), 简体中文 (`zh-CN`), 日本語 (`ja`), 한국어 (`ko`). **880 ключей** в каждом языке; переключение без перезапуска, меню трея пересобирается, системный язык определяется через `GetUserDefaultUILanguage`. Подробности — [docs/LOCALIZATION.md](docs/LOCALIZATION.md).
+- **Локализация на 13 языков:** English (`en`), Հայերեն (`hy`), Русский (`ru`), Deutsch (`de`), Français (`fr`), Español (`es`), Italiano (`it`), Português (`pt`), Polski (`pl`), Türkçe (`tr`), 简体中文 (`zh-CN`), 日本語 (`ja`), 한국어 (`ko`). **885 ключей** в каждом языке; переключение без перезапуска, меню трея пересобирается, системный язык определяется через `GetUserDefaultUILanguage`. Подробности — [docs/LOCALIZATION.md](docs/LOCALIZATION.md).
 - **Сессии `.luma`:** сохранение/загрузка/удаление обоих холстов (desktop + panel), аварийное автосохранение и баннер **Session recovery** после сбоя.
 - **Text-to-Shape DSL:** `rect`, `circle`, `ellipse`, `line`, `arrow`, `triangle`, `polygon`, `roundrect` с цветом/толщиной/заливкой; ошибки с номером строки; вся партия — один шаг Undo.
 - **Цвета:** до 20 недавних цветов, копирование HEX / RGB / HSL.
@@ -211,7 +212,7 @@ luma-overlay.exe [options]
 │                             пересобирается scripts/build-distribution.ps1
 ├─ ui/                        окно настроек: HTML/CSS/JS без сборщика, шрифты Unbounded + Golos Text (OFL)
 │  └─ tests/                  Node-тесты UI и i18n
-├─ locales/                   13 JSON-локалей (880 ключей каждая)
+├─ locales/                   13 JSON-локалей (885 ключей каждая)
 ├─ scripts/                   сборка, E2E/аудиты, i18n, SBOM, notices, бенчмарки, подпись
 ├─ benchmarks/baseline.json   baseline для CI-гейта регрессий (20 %)
 ├─ docs/                      ARCHITECTURE, TESTING, CHANGELOG, MIGRATION, LOCALIZATION,
@@ -261,9 +262,9 @@ powershell -File scripts\test-setup-gui.ps1
 
 ## Тестирование
 
-- **Rust (`luma-overlay`):** 449 тестов проходят, 1 длинный soak помечен `ignored` — модульные тесты (рендер/кэш/dirty-rect/spatial/память/perf/таблет/хоткеи/настройки/сессии/i18n и др.), интеграционные `contracts` (4), `flows` (46), `backdrop` (6), `golden` (1), `property` (7), `short soak` (1), `tablet` (9).
+- **Rust (`luma-overlay`):** 455 тестов проходят, 1 длинный soak помечен `ignored` — модульные тесты (рендер/кэш/dirty-rect/spatial/память/perf/таблет/хоткеи/настройки/сессии/i18n и др.), интеграционные `contracts` (4), `flows` (46), `backdrop` (6), `golden` (1), `property` (7), `short soak` (1), `tablet` (9).
 - **setup-tools:** 24 теста по умолчанию + 24 с фичами `test-hooks`; E2E-сценарии в песочнице (`scripts/test-setup-tools.cjs`) и GUI-сценарии (`scripts/test-setup-gui.ps1`).
-- **JS/UI:** 52 Node-теста (`node --test "ui/tests/*.test.cjs"`), синтаксис `ui/app.js`, i18n-аудит (880 ключей × 13 языков, плейсхолдеры, HTML-теги, серверные шаблоны) — PASS.
+- **JS/UI:** 52 Node-теста (`node --test "ui/tests/*.test.cjs"`), синтаксис `ui/app.js`, i18n-аудит (885 ключей × 13 языков, плейсхолдеры, HTML-теги, серверные шаблоны) — PASS.
 - **Бенчмарки:** `scripts/bench-check.cjs` сверяет 10 метрик с `benchmarks/baseline.json` и падает при регрессии > 20 %; на референсном ПК dirty swizzle 1080p ≈ 16.7 µs против 810.9 µs полного, cache-hit кадра с 240 объектами ≈ 112.8 µs против 11.45 ms полной сцены, экспорт PNG ≈ 34 ms / JPEG ≈ 82 ms.
 - **E2E и ресурсы:** `scripts/e2e-smoke.cjs` (реальный WebView2: 11 страниц, палитра, мастер, экспорт, сессии, хоткеи, i18n, CSP, soak) — PASS; `scripts/measure-handles.cjs` — рост GDI/USER-хэндлов в пределах порога, закрытие в трей освобождает WebView2.
 - **CI:** [`.github/workflows/ci.yml`](.github/workflows/ci.yml) запускает fmt, clippy, Rust-тесты, бенчмарки, soak, JS-тесты, i18n, cargo-deny/audit, сборку Tauri NSIS, setup-tools E2E/GUI, E2E smoke, портативный `--selfcheck`, SBOM и проверку артефактов.

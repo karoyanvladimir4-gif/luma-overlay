@@ -348,16 +348,14 @@ unsafe fn swizzle_avx2_blocks(
 
 /// Dispatch the swizzle to AVX2 when the CPU supports it, keeping the SSE2
 /// path as the baseline fallback (x86_64 always has SSE2). Surfaces of at
-/// least 512 KiB whose source and destination are 32-byte aligned use
-/// non-temporal stores to avoid polluting the cache before
-/// `UpdateLayeredWindowIndirect` reads the DIB from memory.
+/// least 512 KiB whose destination is 32-byte aligned use non-temporal stores
+/// to avoid polluting the cache before `UpdateLayeredWindowIndirect` reads
+/// the DIB from memory (the source is loaded with unaligned loads).
 fn swizzle_dispatch(src: &[u8], dst: &mut [u8], hit_veil: bool) -> usize {
     #[cfg(target_arch = "x86_64")]
     {
         if std::arch::is_x86_feature_detected!("avx2") && src.len() >= 32 {
-            let streaming = src.len() >= 512 * 1024
-                && (src.as_ptr() as usize) % 32 == 0
-                && (dst.as_mut_ptr() as usize) % 32 == 0;
+            let streaming = src.len() >= 512 * 1024 && (dst.as_mut_ptr() as usize) % 32 == 0;
             // SAFETY: AVX2 was detected at runtime and both slices are equal
             // length; the function is `unsafe fn` only for the feature gate.
             return unsafe { swizzle_avx2_blocks(src, dst, hit_veil, streaming) };
@@ -410,13 +408,22 @@ pub fn swizzle_rgba_to_bgra_rect(
     }
     let x0 = rect.x0 as usize * 4;
     let x1 = rect.x1 as usize * 4;
-    for y in rect.y0 as usize..rect.y1 as usize {
-        let off = y * stride;
-        swizzle_rgba_to_bgra_veiled(
-            &src[off + x0..off + x1],
-            &mut dst[off + x0..off + x1],
-            hit_veil,
-        );
+    if x0 == 0 && x1 == stride {
+        // Full-width dirty rows are contiguous in memory: swizzle them in one
+        // call so large updates can take the AVX2 streaming-store path instead
+        // of one short SIMD loop per row.
+        let start = rect.y0 as usize * stride;
+        let end = rect.y1 as usize * stride;
+        swizzle_rgba_to_bgra_veiled(&src[start..end], &mut dst[start..end], hit_veil);
+    } else {
+        for y in rect.y0 as usize..rect.y1 as usize {
+            let off = y * stride;
+            swizzle_rgba_to_bgra_veiled(
+                &src[off + x0..off + x1],
+                &mut dst[off + x0..off + x1],
+                hit_veil,
+            );
+        }
     }
     rect.pixel_count()
 }

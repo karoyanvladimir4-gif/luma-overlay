@@ -878,5 +878,10 @@
   "The desktop canvas has an invalid marker counter ({value})": "デスクトップ キャンバスのマーカー カウンターが無効です ({value})",
   "The panel canvas has an invalid marker counter ({value})": "パネル キャンバスのマーカー カウンターが無効です ({value})",
   "Session contains an invalid object (#{id}) in the desktop canvas": "セッションのデスクトップ キャンバスに無効なオブジェクト (#{id}) が含まれています",
-  "Session contains an invalid object (#{id}) in the panel canvas": "セッションのパネル キャンバスに無効なオブジェクト (#{id}) が含まれています"
+  "Session contains an invalid object (#{id}) in the panel canvas": "セッションのパネル キャンバスに無効なオブジェクト (#{id}) が含まれています",
+  "Performance mode": "パフォーマンスモード",
+  "Balances animation smoothness against CPU, GPU and battery use while the overlay is active. Changes apply immediately.": "オーバーレイの有効中、アニメーションの滑らかさと CPU・GPU・バッテリー消費のバランスを取ります。変更はすぐに反映されます。",
+  "Energy saver": "省電力",
+  "Balanced": "バランス",
+  "Maximum performance": "最大パフォーマンス"
 }

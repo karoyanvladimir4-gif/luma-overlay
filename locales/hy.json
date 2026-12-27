@@ -878,5 +878,10 @@
   "The desktop canvas has an invalid marker counter ({value})": "Աշխատասեղանի կտավն ունի մարկերների անվավեր հաշվիչ ({value})",
   "The panel canvas has an invalid marker counter ({value})": "Վահանակի կտավն ունի մարկերների անվավեր հաշվիչ ({value})",
   "Session contains an invalid object (#{id}) in the desktop canvas": "Նիստը պարունակում է անվավեր օբյեկտ (#{id}) Աշխատասեղանի կտավում",
-  "Session contains an invalid object (#{id}) in the panel canvas": "Նիստը պարունակում է անվավեր օբյեկտ (#{id}) Վահանակի կտավում"
+  "Session contains an invalid object (#{id}) in the panel canvas": "Նիստը պարունակում է անվավեր օբյեկտ (#{id}) Վահանակի կտավում",
+  "Performance mode": "Արտադրողականության ռեժիմ",
+  "Balances animation smoothness against CPU, GPU and battery use while the overlay is active. Changes apply immediately.": "Հավասարակշռում է անիմացիայի հարթությունը և պրոցեսորի, վիդեոքարտի ու մարտկոցի սպառումը, քանի դեռ օվերլեյը ակտիվ է։ Փոփոխությունները կիրառվում են անմիջապես։",
+  "Energy saver": "Էներգախնայողություն",
+  "Balanced": "Հավասարակշռված",
+  "Maximum performance": "Առավելագույն արտադրողականություն"
 }

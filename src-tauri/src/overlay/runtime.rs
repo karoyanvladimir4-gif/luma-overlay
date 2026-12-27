@@ -30,7 +30,7 @@ use crate::export::SceneSnapshot;
 use crate::hotkeys::manager::HotkeyManager;
 use crate::input::pointer::{client_point_from_lparam, wheel_delta_from_wparam, GdiScreen};
 use crate::memory;
-use crate::perf::{PerfSnapshot, PerfTracker};
+use crate::perf::{performance_profile, PerfSnapshot, PerfTracker, PerformanceProfile};
 use crate::platform::windows as win;
 use crate::tablet::{pointer_event_from_wparam, TabletPointerState};
 use crossbeam_channel::{Receiver, Sender, TrySendError};
@@ -93,10 +93,6 @@ const WM_APP_FORCE_QUIT: u32 = WM_APP + 11;
 /// Posted by the out-of-context `SetWinEventHook` callback when the tracked
 /// window moved/minimized/closed; processed on the runtime thread.
 const WM_APP_TARGET_EVENT: u32 = WM_APP + 12;
-/// After deactivation warm full-screen buffers/caches are kept for instant
-/// hotkey reactivation, then released to cap idle working-set memory. Can be
-/// overridden with `LUMA_WARM_RELEASE_MS` (0 = release immediately).
-const IDLE_WARM_RELEASE_MS: f64 = 10.0 * 60.0 * 1000.0;
 /// Soft budget for adaptive quality: consecutive slow frames switch off
 /// cosmetic effects/preview supersampling until frame times recover.
 const ADAPTIVE_SLOW_FRAMES: u32 = 3;
@@ -1125,6 +1121,11 @@ pub struct OverlayRuntime {
     adaptive_reduced: bool,
     adaptive_heavy_frames: u32,
     adaptive_cooldown_until_ms: f64,
+    /// Primary display refresh rate (Hz), refreshed on activation/display
+    /// resync; used by the maximum-performance profile.
+    display_refresh_hz: u32,
+    /// Last time the adaptive governor counted a coalesced cosmetic frame.
+    last_skip_count_ms: f64,
     /// Out-of-context WinEvent hooks watching the Above-app target window.
     win_event_hooks: Vec<isize>,
     target_watch_hwnd: i64,
@@ -1163,6 +1164,13 @@ impl OverlayRuntime {
         let toolbar_surf = LayeredSurface::create(CLASS_NAME, w!("Luma Toolbar"), 0, hinst, 1, 1)
             .map_err(|e| format!("Toolbar window: {e}"))?;
         let mouse_mode = settings.overlay.interaction_mode;
+        let display_refresh_hz = super::monitor::primary_refresh_hz();
+        let idle_release_override = std::env::var("LUMA_WARM_RELEASE_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0);
+        let idle_release_ms =
+            idle_release_override.unwrap_or_else(|| settings.performance.mode.idle_release_ms());
         let toolbar_pos = settings
             .appearance
             .toolbar_position
@@ -1252,11 +1260,7 @@ impl OverlayRuntime {
             frame_deadline_ms: None,
             track_deadline_ms: None,
             idle_release_deadline_ms: None,
-            idle_release_ms: std::env::var("LUMA_WARM_RELEASE_MS")
-                .ok()
-                .and_then(|v| v.trim().parse::<f64>().ok())
-                .filter(|v| v.is_finite() && *v >= 0.0)
-                .unwrap_or(IDLE_WARM_RELEASE_MS),
+            idle_release_ms,
             next_memory_check_ms: f64::INFINITY,
             prewarm_deadline_ms: None,
             revision: 0,
@@ -1274,6 +1278,8 @@ impl OverlayRuntime {
             adaptive_reduced: false,
             adaptive_heavy_frames: 0,
             adaptive_cooldown_until_ms: 0.0,
+            display_refresh_hz,
+            last_skip_count_ms: f64::NEG_INFINITY,
             win_event_hooks: Vec::new(),
             target_watch_hwnd: 0,
         };
@@ -1283,7 +1289,11 @@ impl OverlayRuntime {
         // Pre-allocate full-screen pixmap+DIB pairs in the background for the
         // first activation; untouched prefetch is cleared after 30 s or on
         // activation/memory pressure so it never lingers in the idle process.
-        if rt.settings.overlay.display_mode != DisplayMode::FloatingPanel {
+        // The energy-saving profile skips this prefetch to minimise RAM and
+        // background work while the overlay is inactive.
+        if rt.settings.overlay.display_mode != DisplayMode::FloatingPanel
+            && rt.settings.performance.mode != PerformanceMode::EnergySaver
+        {
             let sizes: Vec<(u32, u32)> = select_monitors(&rt.monitors, rt.settings.overlay.monitor)
                 .iter()
                 .take(2)
@@ -1571,8 +1581,14 @@ impl OverlayRuntime {
         if self.shutting_down {
             return;
         }
+        // Never render synchronously inside a window procedure: high-rate
+        // pointer messages would block the message queue while a frame is
+        // rasterised and present the oldest queued input. Scheduling an
+        // immediate deadline lets the dispatcher drain pending input first,
+        // coalesce it into one frame and then render from `pre_wait_ms`.
         if self.force_flush {
-            self.flush_now();
+            let now = self.now();
+            self.schedule_timer_at(now);
         } else {
             self.pump_frame();
         }
@@ -1945,11 +1961,18 @@ impl OverlayRuntime {
         }
     }
 
+    fn performance_profile(&self) -> PerformanceProfile {
+        performance_profile(
+            self.settings.performance.mode,
+            self.settings.performance.target_fps,
+            self.display_refresh_hz,
+        )
+    }
+
     fn effective_target_fps(&self) -> f64 {
-        self.settings
-            .performance
-            .target_fps
-            .clamp(MIN_TARGET_FPS, MAX_TARGET_FPS) as f64
+        self.performance_profile()
+            .fps
+            .clamp(MIN_TARGET_FPS as f64, MAX_TARGET_FPS as f64)
     }
 
     fn activate(&mut self, now: f64) {
@@ -1959,6 +1982,8 @@ impl OverlayRuntime {
         if self.active {
             return;
         }
+        // The display mode/refresh rate may have changed while hidden.
+        self.display_refresh_hz = super::monitor::primary_refresh_hz();
         let dm = self.settings.overlay.display_mode;
         if dm == DisplayMode::TargetWindow {
             let ok = match &self.settings.overlay.target {
@@ -2149,7 +2174,45 @@ impl OverlayRuntime {
         let mode_changed = settings.overlay.interaction_mode != old.overlay.interaction_mode;
         let show_toolbar_changed = settings.overlay.show_toolbar != old.overlay.show_toolbar;
 
+        let old_perf_mode = old.performance.mode;
         self.settings = settings;
+        let perf_mode = self.settings.performance.mode;
+        let perf_mode_changed = perf_mode != old_perf_mode;
+        self.engine.set_performance_mode(perf_mode);
+        if perf_mode_changed {
+            // Reset the governor and apply the new memory/quality policy
+            // immediately — no restart required.
+            self.adaptive_reduced = false;
+            self.adaptive_heavy_frames = 0;
+            self.adaptive_cooldown_until_ms = 0.0;
+            self.last_skip_count_ms = f64::NEG_INFINITY;
+            self.idle_release_ms = std::env::var("LUMA_WARM_RELEASE_MS")
+                .ok()
+                .and_then(|v| v.trim().parse::<f64>().ok())
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .unwrap_or_else(|| perf_mode.idle_release_ms());
+            if perf_mode == PerformanceMode::EnergySaver {
+                self.engine.trim_caches();
+                window::clear_prewarmed();
+                self.prewarm_deadline_ms = None;
+                if !self.active {
+                    self.release_idle_buffers();
+                }
+            } else if !self.active {
+                self.idle_release_deadline_ms = Some(now + self.idle_release_ms);
+            }
+            if self.active || self.panel.as_ref().is_some_and(|p| p.visible) {
+                self.scene_dirty = true;
+                self.panel_dirty = self.panel.as_ref().is_some_and(|p| p.visible);
+            }
+            self.state_dirty = true;
+            self.force_flush = true;
+            debug!(
+                ?perf_mode,
+                idle_release_ms = self.idle_release_ms,
+                "Performance profile changed"
+            );
+        }
         self.system_dark = win::system_uses_dark_theme();
         self.dark = resolve_dark(&self.settings, self.system_dark);
         // Any settings change may alter toolbar geometry/scale/theme/flyout fit;
@@ -3186,6 +3249,7 @@ impl OverlayRuntime {
         // Re-enumerate monitors and refresh windows. Called for WM_DISPLAYCHANGE / WM_DPICHANGED,
         // WM_SETTINGCHANGE and after resuming from sleep.
         self.monitors = super::monitor::enumerate_monitors();
+        self.display_refresh_hz = super::monitor::primary_refresh_hz();
         self.vscreen = virtual_screen(&self.monitors);
         let now = self.now();
         self.apply_settings(self.settings.clone(), now);
@@ -4929,17 +4993,26 @@ impl OverlayRuntime {
 
     fn pump_frame(&mut self) {
         let now = self.now();
-        let fps = self.effective_target_fps();
-        let mut min_interval = 1000.0 / fps;
-        let has_dirty = self.scene_dirty
-            || self.panel_dirty
-            || self.toolbar_dirty
-            || self.region_dirty
-            || self.state_dirty;
-        // Under adaptive quality, purely cosmetic animation frames (laser
-        // fade / auto-shape hold ticks) are coalesced to half cadence instead
-        // of accumulating lag; input/state updates keep full frame rate.
-        let cosmetic_only = self.adaptive_reduced
+        let profile = self.performance_profile();
+        let base_interval = 1000.0 / profile.fps.max(1.0);
+        let mut min_interval = base_interval;
+        let visual_dirty =
+            self.scene_dirty || self.panel_dirty || self.toolbar_dirty || self.region_dirty;
+        // During continuous drags full state snapshots are coalesced. Do not
+        // treat the still-dirty state as a visual frame to render immediately.
+        if !visual_dirty && self.state_dirty && self.continuous_drag_active() && !self.force_flush {
+            let due = self.last_state_emit_ms + DRAG_STATE_EMIT_INTERVAL_MS;
+            if now < due {
+                self.schedule_timer_at(due);
+                return;
+            }
+        }
+        let has_dirty = visual_dirty || self.state_dirty;
+        // Balanced adaptive quality coalesces purely cosmetic animation frames
+        // (laser fade / auto-shape hold ticks) to half cadence instead of
+        // accumulating lag. Energy saver already runs at its 30 fps cap and
+        // maximum performance never drops frames.
+        let cosmetic_only = profile.coalesces_cosmetic(self.adaptive_reduced)
             && !self.state_dirty
             && !self.region_dirty
             && !self.panel_dirty
@@ -4947,14 +5020,21 @@ impl OverlayRuntime {
             && self.engine.has_animation(now);
         if cosmetic_only {
             min_interval *= 2.0;
-            if has_dirty && now - self.last_present_ms < min_interval {
+            if has_dirty
+                && now - self.last_present_ms >= base_interval
+                && now - self.last_skip_count_ms >= base_interval
+            {
                 self.perf.record_skipped_frame();
+                self.last_skip_count_ms = now;
             }
         }
-        if has_dirty && now - self.last_present_ms >= min_interval {
-            self.flush_now();
-        } else if has_dirty {
-            self.schedule_timer_at(self.last_present_ms + min_interval);
+        if has_dirty {
+            if now - self.last_present_ms >= min_interval {
+                // Due now: serviced by the dispatcher after the input batch.
+                self.schedule_timer_at(now);
+            } else {
+                self.schedule_timer_at(self.last_present_ms + min_interval);
+            }
         } else {
             self.schedule_animation_timer(now);
         }
@@ -5060,14 +5140,25 @@ impl OverlayRuntime {
         let frame_start = Instant::now();
         let now = self.now();
         self.frame_deadline_ms = None;
+        let profile = self.performance_profile();
+        let mode = profile.mode;
         // Adaptive quality: compare the last frame's work time with the target
         // interval and trim cosmetic work/supersampling when frames run long.
-        if self.adaptive_reduced && now >= self.adaptive_cooldown_until_ms {
+        if !profile.adaptive_governor && self.adaptive_reduced {
+            self.adaptive_reduced = false;
+            self.adaptive_heavy_frames = 0;
+        }
+        if profile.adaptive_governor
+            && self.adaptive_reduced
+            && now >= self.adaptive_cooldown_until_ms
+        {
             self.adaptive_reduced = false;
             self.adaptive_heavy_frames = 0;
             debug!("Adaptive quality restored full effects");
         }
-        self.engine.set_reduce_effects(self.adaptive_reduced);
+        self.engine.set_performance_mode(mode);
+        self.engine
+            .set_reduce_effects(profile.effects_reduced(self.adaptive_reduced));
         // Retry any deferred UI events first (non-blocking).
         self.event_tx.flush_pending();
         // Clear dirty flags of sources that cannot be drawn right now: an
@@ -5155,6 +5246,7 @@ impl OverlayRuntime {
             }
         }
 
+        let frame_end = self.now();
         let elapsed = frame_start.elapsed().as_secs_f32() * 1000.0;
         if presented {
             if elapsed < 500.0 {
@@ -5175,24 +5267,39 @@ impl OverlayRuntime {
             }
             self.panic_backoff_ms = 0.0;
             self.next_memory_check_ms = self.now() + MEMORY_CHECK_INTERVAL_MS;
-            let target_interval = 1000.0 / self.effective_target_fps().max(1.0);
-            let heavy = elapsed as f64 > target_interval * 1.6;
-            if heavy {
-                self.adaptive_heavy_frames = self.adaptive_heavy_frames.saturating_add(1);
-                if !self.adaptive_reduced && self.adaptive_heavy_frames >= ADAPTIVE_SLOW_FRAMES {
-                    self.adaptive_reduced = true;
-                    self.adaptive_cooldown_until_ms = now + ADAPTIVE_COOLDOWN_MS;
-                    debug!(
-                        frame_ms = elapsed,
-                        target_ms = target_interval,
-                        "Adaptive quality: reducing cosmetic effects and preview resolution"
-                    );
+            let target_interval = 1000.0 / profile.fps.max(1.0);
+            let overran = elapsed as f64 > target_interval;
+            // Balanced/max keep a fixed cadence anchored to frame start (a long
+            // frame is followed immediately by the next one); energy saver keeps
+            // the cadence while frames fit the budget and paces from completion
+            // once a frame overruns, so a busy device never spins back-to-back.
+            self.last_present_ms = if profile.pace_after_completion && overran {
+                frame_end
+            } else {
+                now
+            };
+            if profile.adaptive_governor {
+                let heavy = elapsed as f64 > target_interval * 1.6;
+                if heavy {
+                    self.adaptive_heavy_frames = self.adaptive_heavy_frames.saturating_add(1);
+                    if !self.adaptive_reduced && self.adaptive_heavy_frames >= ADAPTIVE_SLOW_FRAMES
+                    {
+                        self.adaptive_reduced = true;
+                        self.adaptive_cooldown_until_ms = frame_end + ADAPTIVE_COOLDOWN_MS;
+                        debug!(
+                            frame_ms = elapsed,
+                            target_ms = target_interval,
+                            mode = ?mode,
+                            "Adaptive quality: reducing cosmetic effects and preview resolution"
+                        );
+                    }
+                } else {
+                    self.adaptive_heavy_frames = self.adaptive_heavy_frames.saturating_sub(1);
                 }
             } else {
-                self.adaptive_heavy_frames = self.adaptive_heavy_frames.saturating_sub(1);
+                self.adaptive_heavy_frames = 0;
             }
         }
-        self.last_present_ms = now;
         self.event_tx.flush_pending();
         let has_dirty = self.scene_dirty
             || self.panel_dirty
@@ -5209,7 +5316,13 @@ impl OverlayRuntime {
             };
             self.schedule_timer_at(due);
         } else {
-            self.schedule_animation_timer(now);
+            let interval = 1000.0 / profile.fps.max(1.0);
+            let base = if profile.pace_after_completion && elapsed as f64 > interval {
+                frame_end
+            } else {
+                now
+            };
+            self.schedule_animation_timer(base);
         }
     }
 

@@ -6,10 +6,11 @@ use crate::config::settings::MonitorSelection;
 use crate::drawing::geometry::{Point, Rect};
 use tracing::warn;
 
-use windows::core::BOOL;
+use windows::core::{BOOL, PCWSTR};
 use windows::Win32::Foundation::{LPARAM, RECT};
 use windows::Win32::Graphics::Gdi::{
-    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW,
+    EnumDisplayMonitors, EnumDisplaySettingsW, GetMonitorInfoW, DEVMODEW, ENUM_CURRENT_SETTINGS,
+    HDC, HMONITOR, MONITORINFOEXW,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -105,6 +106,25 @@ unsafe extern "system" fn monitor_enum_proc(
         warn!("Monitor enumeration callback panicked; skipping this monitor");
     }
     BOOL(1)
+}
+
+/// Current refresh rate of the primary display in Hz. Used by the maximum
+/// performance profile to pace animation at the display cadence (capped at
+/// 300 fps). Falls back to 60 Hz when Windows reports an invalid value.
+pub fn primary_refresh_hz() -> u32 {
+    unsafe {
+        let mut mode = DEVMODEW {
+            dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+            ..Default::default()
+        };
+        if EnumDisplaySettingsW(PCWSTR::null(), ENUM_CURRENT_SETTINGS, &mut mode).as_bool() {
+            let hz = mode.dmDisplayFrequency;
+            if (24..=1000).contains(&hz) {
+                return hz;
+            }
+        }
+    }
+    60
 }
 
 /// Enumerate active monitors in physical pixels. Falls back to a single

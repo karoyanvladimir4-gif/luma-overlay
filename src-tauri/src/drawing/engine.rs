@@ -9,15 +9,18 @@ use super::history::{History, SceneSnapshot};
 use super::limits::*;
 use super::objects::*;
 use super::renderer::{
-    path_cache_stats, render_grid, render_laser, render_objects_layer, render_preview_object,
-    render_scene_filtered, render_scene_spotlights, render_selection_ui, reset_preview_path_cache,
-    trim_path_caches, wrap_text, Handle, LaserPoint, PathCacheStats, RenderCtx, SelectionVisual,
+    path_cache_stats, render_grid, render_laser, render_objects_layer_excluding,
+    render_preview_object, render_scene_filtered, render_scene_spotlights, render_selection_ui,
+    reset_preview_path_cache, set_path_cache_scale, set_render_quality, trim_path_caches,
+    wrap_text, Handle, LaserPoint, PathCacheStats, RenderCtx, RenderQuality, SelectionVisual,
     LASER_LIFETIME_MS,
 };
 use super::spatial::{SpatialBuildKey, SpatialIndex};
 use super::stroke::StrokeSmoother;
 use super::text::{next_grapheme_boundary, prev_grapheme_boundary, FontStore};
-use crate::config::settings::{parse_hex_color, AppSettings, TextAlign, WheelMode};
+use crate::config::settings::{
+    parse_hex_color, AppSettings, PerformanceMode, TextAlign, WheelMode,
+};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -580,6 +583,9 @@ struct MoveG {
     last: Point,
     before: Option<Vec<Object>>,
     dirty: bool,
+    /// True when the moved objects are rendered as a dynamic overlay while the
+    /// committed scene layer stays cached (no full-scene rebuild per frame).
+    overlay_only: bool,
 }
 
 struct ResizeG {
@@ -593,6 +599,7 @@ struct ResizeG {
     pivot_start: Point,
     rotation: f32,
     before: Option<Vec<Object>>,
+    overlay_only: bool,
 }
 
 struct RotateG {
@@ -603,6 +610,17 @@ struct RotateG {
     pivot: Point,
     start_angle: f32,
     before: Option<Vec<Object>>,
+    overlay_only: bool,
+}
+
+/// Objects being moved/resized/rotated: excluded from the cached committed
+/// object layer and rendered in the dynamic overlay pass until the gesture
+/// commits. This keeps interactive dragging smooth on complex scenes because
+/// each frame only restores/repaints the moved objects' dirty rectangle.
+struct TransformLayer {
+    canvas: CanvasKind,
+    /// Sorted object ids (binary-searchable) excluded from the committed layer.
+    ids: Vec<u64>,
 }
 
 struct MarqueeG {
@@ -768,6 +786,10 @@ pub struct Engine {
     pen_tilt: Option<f32>,
     /// Adaptive quality: reduce cosmetic effects/preview resolution.
     reduce_effects: bool,
+    /// Active performance profile (laser sampling, effect quality, caches).
+    performance_mode: PerformanceMode,
+    /// Objects rendered as a dynamic overlay during move/resize/rotate.
+    transform_layer: Option<TransformLayer>,
     /// Cached committed scene layers for the last rendered surface.
     scene_cache: Option<SceneCache>,
     /// Opaque stamp of the runtime-painted backdrop; part of the cache key.
@@ -850,6 +872,7 @@ impl Engine {
         let params = ToolParams::from_settings(settings);
         let limit = params.max_undo_steps;
         let budget = params.history_memory_bytes;
+        set_path_cache_scale(settings.performance.mode.path_cache_scale());
         Self {
             params,
             desktop: Canvas::new(CanvasKind::Desktop, limit, budget),
@@ -873,6 +896,8 @@ impl Engine {
             pen_pressure: None,
             pen_tilt: None,
             reduce_effects: false,
+            performance_mode: settings.performance.mode,
+            transform_layer: None,
             scene_cache: None,
             backdrop_stamp: 0,
             prev_dynamic: IntRect::EMPTY,
@@ -914,6 +939,11 @@ impl Engine {
         self.scene_cache = None;
         self.prev_dynamic = IntRect::EMPTY;
         self.spatial.borrow_mut().take();
+    }
+
+    /// Live laser point count (diagnostics/tests for mode-dependent sampling).
+    pub fn laser_point_count(&self) -> usize {
+        self.laser.len()
     }
 
     /// Borrowed spatial index maintained for the given canvas revision.
@@ -983,6 +1013,106 @@ impl Engine {
     /// governor: reduces cosmetic overdraw and text/sticky supersampling.
     pub fn set_reduce_effects(&mut self, reduced: bool) {
         self.reduce_effects = reduced;
+    }
+
+    /// Switch the active performance profile at runtime (no restart). Energy
+    /// saver shrinks the derived path caches; maximum performance grows them
+    /// slightly; balanced restores the standard budgets.
+    pub fn set_performance_mode(&mut self, mode: PerformanceMode) {
+        if self.performance_mode == mode {
+            return;
+        }
+        self.performance_mode = mode;
+        set_path_cache_scale(mode.path_cache_scale());
+    }
+
+    pub fn performance_mode(&self) -> PerformanceMode {
+        self.performance_mode
+    }
+
+    /// Effective render quality for this frame: the adaptive switch or the
+    /// energy profile reduces cosmetic effects, and the performance mode
+    /// selects laser fade batching / glow layers.
+    fn current_render_quality(&self) -> RenderQuality {
+        let reduced = self.reduce_effects || self.performance_mode.reduces_effects();
+        let buckets = if reduced {
+            match self.performance_mode {
+                PerformanceMode::EnergySaver => 5,
+                PerformanceMode::Balanced => 6,
+                PerformanceMode::MaxPerformance => 8,
+            }
+        } else {
+            self.performance_mode.laser_fade_buckets()
+        };
+        RenderQuality {
+            reduced_effects: reduced,
+            laser_fade_buckets: buckets,
+            laser_glow_layers: if reduced { 0 } else { 2 },
+        }
+    }
+
+    /// Append a laser sample with mode-specific distance coalescing and cap.
+    /// Raw pointer input can arrive at 1000 Hz; sampling every pixel would make
+    /// the trail path needlessly dense without a visible difference. Samples
+    /// closer than the mode's step are folded into the trail head (its position
+    /// follows the cursor immediately) and a fresh trail vertex is committed at
+    /// most every 16 ms so slow movement still leaves a continuous trail.
+    fn push_laser_point(&mut self, x: f32, y: f32, now_ms: f64) {
+        let mode = self.performance_mode;
+        let min_step = mode.laser_min_step_px() / self.zoom().max(0.01);
+        if let Some(last) = self.laser.last_mut() {
+            let dx = x - last.x;
+            let dy = y - last.y;
+            if dx * dx + dy * dy < min_step * min_step && now_ms - last.time_ms < 16.0 {
+                last.x = x;
+                last.y = y;
+                return;
+            }
+        }
+        self.laser.push(LaserPoint {
+            x,
+            y,
+            time_ms: now_ms,
+        });
+        self.trim_laser(now_ms);
+    }
+
+    /// Begin excluding moving/resized objects from the committed scene layer.
+    /// Spotlight objects are not excluded because their dim/hole pass must be
+    /// composited under all annotations; they keep the regular full-redraw path.
+    fn begin_transform_layer(&mut self, canvas: CanvasKind, ids: &[u64]) -> bool {
+        let has_spotlight = self
+            .canvas(canvas)
+            .objects
+            .iter()
+            .any(|o| ids.contains(&o.id) && matches!(o.geometry, ObjectGeometry::Spotlight(_)));
+        if has_spotlight || ids.is_empty() {
+            self.transform_layer = None;
+            return false;
+        }
+        let mut sorted = ids.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        self.transform_layer = Some(TransformLayer {
+            canvas,
+            ids: sorted,
+        });
+        self.dirty = true;
+        true
+    }
+
+    /// Finish the transform overlay: the moved objects become part of the
+    /// committed scene again, so bump the revision and rebuild the cache once.
+    fn end_transform_layer(&mut self, canvas: CanvasKind) {
+        if self
+            .transform_layer
+            .as_ref()
+            .is_some_and(|t| t.canvas == canvas)
+        {
+            self.transform_layer = None;
+            self.canvas_mut(canvas).touch_revision();
+            self.dirty = true;
+        }
     }
 
     /// Combined width multiplier for the current stylus sample: pressure curve
@@ -1121,9 +1251,11 @@ impl Engine {
     }
 
     pub fn has_animation(&self, now_ms: f64) -> bool {
+        // Laser points are appended in chronological order and trimmed from
+        // the front, so only the newest sample needs to be checked.
         self.laser
-            .iter()
-            .any(|p| now_ms - p.time_ms < LASER_LIFETIME_MS)
+            .last()
+            .is_some_and(|p| now_ms - p.time_ms < LASER_LIFETIME_MS)
     }
 
     pub fn is_text_blink_needed(&self) -> bool {
@@ -2670,12 +2802,7 @@ impl Engine {
         self.hover_canvas = Some(cpt);
         let tool = self.effective_tool();
         if tool == ToolKind::Laser {
-            self.laser.push(LaserPoint {
-                x: cpt.x,
-                y: cpt.y,
-                time_ms: now_ms,
-            });
-            self.trim_laser(now_ms);
+            self.push_laser_point(cpt.x, cpt.y, now_ms);
             self.dirty = true;
         }
         match &mut self.gesture {
@@ -2700,10 +2827,17 @@ impl Engine {
     }
 
     fn trim_laser(&mut self, now_ms: f64) {
-        self.laser
-            .retain(|p| now_ms - p.time_ms < LASER_LIFETIME_MS);
-        if self.laser.len() > 512 {
-            let drop = self.laser.len() - 512;
+        // Points are chronological: drop the expired prefix without scanning
+        // (or reallocating) on every raw pointer sample.
+        let expired = self
+            .laser
+            .partition_point(|p| now_ms - p.time_ms >= LASER_LIFETIME_MS);
+        if expired > 0 {
+            self.laser.drain(0..expired);
+        }
+        let max = self.performance_mode.laser_max_points();
+        if self.laser.len() > max {
+            let drop = self.laser.len() - max;
             self.laser.drain(0..drop);
         }
     }
@@ -2813,6 +2947,8 @@ impl Engine {
                                     let pivot = obj.pivot();
                                     let start_angle =
                                         (cpt.y - pivot.y).atan2(cpt.x - pivot.x).to_degrees();
+                                    let overlay_only =
+                                        self.begin_transform_layer(canvas, &[obj.id]);
                                     self.gesture = Some(Gesture::Rotate(RotateG {
                                         canvas,
                                         index: sel_idx,
@@ -2820,6 +2956,7 @@ impl Engine {
                                         pivot,
                                         start_angle,
                                         before: Some(before),
+                                        overlay_only,
                                     }));
                                 } else {
                                     let b = obj.local_bounds();
@@ -2827,6 +2964,8 @@ impl Engine {
                                     let anchor_world = obj.local_to_world(anchor_local);
                                     let pivot_start = b.center();
                                     let rotation = obj.rotation;
+                                    let overlay_only =
+                                        self.begin_transform_layer(canvas, &[obj.id]);
                                     self.gesture = Some(Gesture::Resize(ResizeG {
                                         canvas,
                                         handle,
@@ -2837,6 +2976,7 @@ impl Engine {
                                         pivot_start,
                                         rotation,
                                         before: Some(before),
+                                        overlay_only,
                                     }));
                                 }
                                 return events;
@@ -2883,6 +3023,8 @@ impl Engine {
                         .filter(|(_, o)| moving_ids.contains(&o.id))
                         .map(|(i, o)| (o.id, i))
                         .collect();
+                    let moving_list: Vec<u64> = originals.iter().map(|o| o.id).collect();
+                    let overlay_only = self.begin_transform_layer(canvas, &moving_list);
                     let before = self.canvas(canvas).objects.clone();
                     self.gesture = Some(Gesture::Move(MoveG {
                         canvas,
@@ -2892,6 +3034,7 @@ impl Engine {
                         last: Point::new(0.0, 0.0),
                         before: Some(before),
                         dirty: false,
+                        overlay_only,
                     }));
                     self.dirty = true;
                     events.push(EngineEvent::DocumentChanged { canvas });
@@ -2940,12 +3083,7 @@ impl Engine {
 
         if self.params.tool == ToolKind::Laser {
             // Laser emits points on hover; clicking just places a fresh point.
-            let cpt2 = cpt;
-            self.laser.push(LaserPoint {
-                x: cpt2.x,
-                y: cpt2.y,
-                time_ms: now_ms,
-            });
+            self.push_laser_point(cpt.x, cpt.y, now_ms);
             self.dirty = true;
             return events;
         }
@@ -3237,27 +3375,36 @@ impl Engine {
     }
 
     fn cancel_in_progress_drawing(&mut self) {
-        match self.gesture {
+        match self.gesture.take() {
             Some(Gesture::Freehand(_))
             | Some(Gesture::Shape(_))
             | Some(Gesture::Sticky(_))
             | Some(Gesture::Spotlight(_))
             | Some(Gesture::Ruler(_))
             | Some(Gesture::Screenshot(_)) => {
-                self.gesture = None;
                 self.preview = None;
                 self.dirty = true;
             }
             Some(Gesture::Marquee(_)) | Some(Gesture::Freeform(_)) | Some(Gesture::Erase(_)) => {
                 self.cancel_gesture();
             }
-            Some(Gesture::Move(_))
-            | Some(Gesture::Resize(_))
-            | Some(Gesture::Rotate(_))
-            | Some(Gesture::Pan(_))
-            | None => {
+            Some(Gesture::Move(g)) => {
                 // Transforms keep their applied state (history was recorded lazily).
-                self.gesture = None;
+                self.end_transform_layer(g.canvas);
+                self.preview = None;
+                self.dirty = true;
+            }
+            Some(Gesture::Resize(g)) => {
+                self.end_transform_layer(g.canvas);
+                self.preview = None;
+                self.dirty = true;
+            }
+            Some(Gesture::Rotate(g)) => {
+                self.end_transform_layer(g.canvas);
+                self.preview = None;
+                self.dirty = true;
+            }
+            Some(Gesture::Pan(_)) | None => {
                 self.preview = None;
                 self.dirty = true;
             }
@@ -3265,6 +3412,9 @@ impl Engine {
     }
 
     fn cancel_gesture(&mut self) {
+        if let Some(t) = self.transform_layer.take() {
+            self.canvas_mut(t.canvas).touch_revision();
+        }
         self.gesture = None;
         self.preview = None;
         self.dirty = true;
@@ -3304,16 +3454,19 @@ impl Engine {
                 let _ = access;
             }
             Gesture::Move(m) => {
+                self.end_transform_layer(m.canvas);
                 if m.dirty {
                     events.push(EngineEvent::DocumentChanged { canvas: m.canvas });
                 }
             }
             Gesture::Resize(r) => {
+                self.end_transform_layer(r.canvas);
                 if r.before.is_none() {
                     events.push(EngineEvent::DocumentChanged { canvas: r.canvas });
                 }
             }
             Gesture::Rotate(r) => {
+                self.end_transform_layer(r.canvas);
                 if r.before.is_none() {
                     events.push(EngineEvent::DocumentChanged { canvas: r.canvas });
                 }
@@ -3566,12 +3719,7 @@ impl Engine {
         self.hover_canvas = Some(cpt);
         let tool = self.effective_tool();
         if tool == ToolKind::Laser && self.text_edit.is_none() {
-            self.laser.push(LaserPoint {
-                x: cpt.x,
-                y: cpt.y,
-                time_ms: now_ms,
-            });
-            self.trim_laser(now_ms);
+            self.push_laser_point(cpt.x, cpt.y, now_ms);
             self.dirty = true;
             return Vec::new();
         }
@@ -3708,7 +3856,10 @@ impl Engine {
                     }
                     g.last = Point::new(dx, dy);
                     // Translate the selected slots in place: no per-move object
-                    // clones and no linear id search through the scene.
+                    // clones and no linear id search through the scene. When the
+                    // moved objects render as a dynamic overlay, keep the
+                    // committed scene revision stable so the cached object layer
+                    // is reused frame to frame.
                     let c = self.canvas_mut(g.canvas);
                     for o in &g.originals {
                         if let Some(&idx) = g.index.get(&o.id) {
@@ -3719,7 +3870,9 @@ impl Engine {
                             }
                         }
                     }
-                    c.touch_revision();
+                    if !g.overlay_only {
+                        c.touch_revision();
+                    }
                     self.dirty = true;
                 }
             }
@@ -3736,7 +3889,9 @@ impl Engine {
                                 *slot = obj;
                             }
                         }
-                        c.touch_revision();
+                        if !g.overlay_only {
+                            c.touch_revision();
+                        }
                         self.dirty = true;
                     }
                 }
@@ -3757,7 +3912,9 @@ impl Engine {
                             slot.rotation = new_rot;
                         }
                     }
-                    c.touch_revision();
+                    if !g.overlay_only {
+                        c.touch_revision();
+                    }
                     self.dirty = true;
                 }
             }
@@ -3936,16 +4093,19 @@ impl Engine {
                 events.extend(self.commit_shape(&g));
             }
             Gesture::Move(g) => {
+                self.end_transform_layer(g.canvas);
                 if g.dirty {
                     events.push(EngineEvent::DocumentChanged { canvas: g.canvas });
                 }
             }
             Gesture::Resize(g) => {
+                self.end_transform_layer(g.canvas);
                 if g.before.is_none() {
                     events.push(EngineEvent::DocumentChanged { canvas: g.canvas });
                 }
             }
             Gesture::Rotate(g) => {
+                self.end_transform_layer(g.canvas);
                 if g.before.is_none() {
                     events.push(EngineEvent::DocumentChanged { canvas: g.canvas });
                 }
@@ -4180,10 +4340,9 @@ impl Engine {
         legacy_base: bool,
     ) -> (bool, IntRect) {
         let mut stats = RenderStats::default();
-        super::renderer::set_reduced_effects(self.reduce_effects);
+        set_render_quality(self.current_render_quality());
         let mut on_cache_miss = Some(on_cache_miss);
-        self.laser
-            .retain(|p| opts.now_ms - p.time_ms < LASER_LIFETIME_MS);
+        self.trim_laser(opts.now_ms);
         let preview = self.preview.take();
         if preview
             .as_ref()
@@ -4193,6 +4352,14 @@ impl Engine {
         }
         let mut cache = self.scene_cache.take();
         let active = self.active;
+        // Objects being dragged/resized/rotated are rendered as a dynamic
+        // overlay and excluded from the cached committed object layer.
+        let excluded_ids: Vec<u64> = self
+            .transform_layer
+            .as_ref()
+            .filter(|t| t.canvas == active)
+            .map(|t| t.ids.clone())
+            .unwrap_or_default();
         let (view, origin, canvas_revision, canvas_kind_code) = {
             let c = self.canvas(active);
             (
@@ -4284,6 +4451,9 @@ impl Engine {
                 pixmap,
                 &self.laser,
                 preview.as_ref(),
+                // The direct full-scene render above already paints every
+                // object (including moving ones); only draw dynamic overlays.
+                None,
                 ui.as_ref(),
                 &ctx,
                 opts,
@@ -4306,6 +4476,7 @@ impl Engine {
             let objects_key = scene_objects_key(
                 canvas_kind_code,
                 canvas_revision,
+                &excluded_ids,
                 &view,
                 origin,
                 surface_origin_screen,
@@ -4363,10 +4534,11 @@ impl Engine {
                     if cache.objects_key != objects_key {
                         let start = Instant::now();
                         cache.objects_layer.data_mut().fill(0);
-                        render_objects_layer(
+                        render_objects_layer_excluding(
                             &mut cache.objects_layer,
                             &canvas.objects,
                             Some(&visible_indices),
+                            &excluded_ids,
                             &ctx,
                         );
                         cache.objects_key = objects_key;
@@ -4419,10 +4591,11 @@ impl Engine {
                     if cache.objects_key != objects_key {
                         let start = Instant::now();
                         cache.objects_layer.data_mut().fill(0);
-                        render_objects_layer(
+                        render_objects_layer_excluding(
                             &mut cache.objects_layer,
                             &canvas.objects,
                             Some(&visible_indices),
+                            &excluded_ids,
                             &ctx,
                         );
                         cache.objects_key = objects_key;
@@ -4476,6 +4649,8 @@ impl Engine {
                         pixmap,
                         &self.laser,
                         preview.as_ref(),
+                        (!excluded_ids.is_empty())
+                            .then_some((&canvas.objects[..], &excluded_ids[..])),
                         ui.as_ref(),
                         &ctx,
                         opts,
@@ -4496,6 +4671,8 @@ impl Engine {
                         pixmap,
                         &self.laser,
                         preview.as_ref(),
+                        (!excluded_ids.is_empty())
+                            .then_some((&canvas.objects[..], &excluded_ids[..])),
                         ui.as_ref(),
                         &ctx,
                         opts,
@@ -4534,6 +4711,7 @@ impl Engine {
                     pixmap,
                     &self.laser,
                     preview.as_ref(),
+                    None,
                     ui.as_ref(),
                     &ctx,
                     opts,
@@ -5371,6 +5549,7 @@ fn draw_dynamic_overlays(
     pixmap: &mut tiny_skia::Pixmap,
     laser: &[LaserPoint],
     preview: Option<&Object>,
+    moving: Option<(&[Object], &[u64])>,
     ui: Option<&SelectionVisual>,
     ctx: &RenderCtx,
     opts: &RenderOptions,
@@ -5378,6 +5557,16 @@ fn draw_dynamic_overlays(
     let w = pixmap.width();
     let h = pixmap.height();
     let mut cur = IntRect::EMPTY;
+    // Objects being dragged/resized/rotated are excluded from the committed
+    // object layer and rasterised here (no persistent path-cache churn).
+    if let Some((objects, ids)) = moving {
+        for obj in objects {
+            if ids.binary_search(&obj.id).is_ok() {
+                cur = cur.union(&object_pixel_dirty(obj, ctx, w, h));
+                render_preview_object(pixmap, obj, ctx);
+            }
+        }
+    }
     if let Some(preview) = preview {
         if !matches!(preview.geometry, ObjectGeometry::Spotlight(_)) {
             cur = cur.union(&object_pixel_dirty(preview, ctx, w, h));
@@ -5464,9 +5653,11 @@ fn scene_base_key(
     h.0 | 1
 }
 
+#[allow(clippy::too_many_arguments)]
 fn scene_objects_key(
     canvas_kind: u32,
     revision: u64,
+    excluded_ids: &[u64],
     view: &View,
     origin: Point,
     surface_origin: Point,
@@ -5475,6 +5666,10 @@ fn scene_objects_key(
     let mut h = SceneHasher::new(0x4f42_4a53);
     h.u32(canvas_kind);
     h.u64(revision);
+    h.u32(excluded_ids.len() as u32);
+    for id in excluded_ids {
+        h.u64(*id);
+    }
     h.f32(view.zoom);
     h.point(view.offset);
     h.point(origin);
@@ -6733,6 +6928,208 @@ mod dirty_protocol_tests {
             b.data(),
             "dirty-rect frame must equal a fresh full render"
         );
+    }
+
+    #[test]
+    fn laser_sampling_is_coalesced_and_mode_dependent() {
+        use crate::config::settings::PerformanceMode;
+        let mut counts = Vec::new();
+        for mode in [
+            PerformanceMode::EnergySaver,
+            PerformanceMode::Balanced,
+            PerformanceMode::MaxPerformance,
+        ] {
+            let mut e = engine();
+            e.set_tool(ToolKind::Laser);
+            e.set_performance_mode(mode);
+            // High-rate pointer: 600 samples 1 ms apart, 2 px apart each.
+            let mut t = 1000.0;
+            for i in 0..600 {
+                e.pointer_move(
+                    Point::new(100.0 + i as f32 * 2.0, 100.0),
+                    Mods::default(),
+                    t,
+                );
+                t += 1.0;
+            }
+            let n = e.laser_point_count();
+            assert!(n > 0 && n <= mode.laser_max_points(), "{mode:?} kept {n}");
+            counts.push(n);
+        }
+        assert!(
+            counts[0] < counts[1] && counts[1] < counts[2],
+            "modes must sample the trail differently: {counts:?}"
+        );
+    }
+
+    #[test]
+    fn laser_render_quality_changes_with_mode_without_restart() {
+        use crate::config::settings::PerformanceMode;
+        let opts = RenderOptions {
+            now_ms: 1100.0,
+            show_interaction_ui: false,
+            allow_grid: false,
+            grid_light: true,
+            caret_visible: false,
+            accent: [10, 132, 255],
+        };
+        let lit_for = |mode: PerformanceMode| -> usize {
+            let mut e = engine();
+            e.set_tool(ToolKind::Laser);
+            e.set_performance_mode(mode);
+            for i in 0..20 {
+                e.pointer_move(
+                    Point::new(
+                        40.0 + i as f32 * 12.0,
+                        100.0 + (i as f32 * 0.3).sin() * 20.0,
+                    ),
+                    Mods::default(),
+                    1000.0 + i as f64 * 8.0,
+                );
+            }
+            let mut pm = tiny_skia::Pixmap::new(400, 300).unwrap();
+            let animating = e.render_active(&mut pm, Point::new(0.0, 0.0), (400, 300), &opts);
+            assert!(animating, "laser animation still needs frames in {mode:?}");
+            pm.data().chunks(4).filter(|p| p[3] > 8).count()
+        };
+        let energy = lit_for(PerformanceMode::EnergySaver);
+        let balanced = lit_for(PerformanceMode::Balanced);
+        let max = lit_for(PerformanceMode::MaxPerformance);
+        assert!(energy > 100, "energy saver still draws the trail: {energy}");
+        assert!(
+            max >= balanced && balanced > energy,
+            "full glow modes draw more pixels than reduced energy mode: \
+             energy={energy} balanced={balanced} max={max}"
+        );
+        // Switching mode on a live engine re-renders immediately.
+        let mut e = engine();
+        e.set_tool(ToolKind::Laser);
+        for i in 0..20 {
+            e.pointer_move(
+                Point::new(40.0 + i as f32 * 12.0, 100.0),
+                Mods::default(),
+                1000.0 + i as f64 * 8.0,
+            );
+        }
+        let mut pm = tiny_skia::Pixmap::new(400, 300).unwrap();
+        e.set_performance_mode(PerformanceMode::MaxPerformance);
+        e.render_active(&mut pm, Point::new(0.0, 0.0), (400, 300), &opts);
+        let max_now = pm.data().chunks(4).filter(|p| p[3] > 8).count();
+        e.set_performance_mode(PerformanceMode::EnergySaver);
+        e.render_active(&mut pm, Point::new(0.0, 0.0), (400, 300), &opts);
+        let energy_now = pm.data().chunks(4).filter(|p| p[3] > 8).count();
+        assert!(energy_now < max_now, "mode switch changes rendered trail");
+    }
+
+    #[test]
+    fn dragging_object_keeps_scene_cache_and_matches_full_render() {
+        use crate::config::settings::PerformanceMode;
+        let make_obj = |id: u64, x: f32, y: f32, w: f32, h: f32, fill: Option<[u8; 3]>| {
+            Object::new(
+                id,
+                ObjectGeometry::Shape(ShapeData {
+                    kind: ShapeKind::Rectangle,
+                    geometry: ShapeGeometry::Rect(Rect::from_xywh(x, y, w, h)),
+                    width: 3.0,
+                    fill,
+                    corner_radius: 0.0,
+                }),
+                [10, 132, 255],
+                1.0,
+            )
+        };
+        let objects = vec![
+            make_obj(1, 30.0, 30.0, 50.0, 40.0, Some([200, 200, 200])),
+            make_obj(2, 100.0, 100.0, 80.0, 60.0, Some([10, 132, 255])),
+        ];
+        let opts = RenderOptions {
+            now_ms: 1000.0,
+            show_interaction_ui: false,
+            allow_grid: false,
+            grid_light: true,
+            caret_visible: false,
+            accent: [10, 132, 255],
+        };
+        let mut e = engine();
+        e.set_tool(ToolKind::Select);
+        e.desktop.objects = objects.clone();
+        e.desktop.touch_revision();
+        e.render_active(
+            &mut tiny_skia::Pixmap::new(400, 300).unwrap(),
+            Point::new(0.0, 0.0),
+            (400, 300),
+            &opts,
+        );
+        // Grab the filled object at its centre and drag it.
+        e.pointer_down(
+            PointerButton::Left,
+            Point::new(140.0, 130.0),
+            Mods::default(),
+            1000.0,
+            &NoScreen,
+        );
+        e.pointer_move(Point::new(180.0, 160.0), Mods::default(), 1016.0);
+        let rev_after_first = e.desktop.revision;
+        let mut pm = tiny_skia::Pixmap::new(400, 300).unwrap();
+        let (_, dirty_first) =
+            e.render_active_tracked(&mut pm, Point::new(0.0, 0.0), (400, 300), &opts, |p| {
+                p.data_mut().fill(0)
+            });
+        assert!(
+            e.last_render_stats().objects_rebuilt,
+            "first move rebuilds once with the dragged object excluded"
+        );
+        // Subsequent moves keep the committed scene revision and object layer.
+        for i in 2..=5 {
+            e.pointer_move(
+                Point::new(140.0 + i as f32 * 18.0, 130.0 + i as f32 * 12.0),
+                Mods::default(),
+                1000.0 + i as f64 * 16.0,
+            );
+            let (_, dirty) =
+                e.render_active_tracked(&mut pm, Point::new(0.0, 0.0), (400, 300), &opts, |p| {
+                    p.data_mut().fill(0)
+                });
+            let st = e.last_render_stats();
+            assert!(
+                st.cache_hit,
+                "moving frame {i} must hit the committed cache"
+            );
+            assert!(!st.objects_rebuilt && !st.full_redraw);
+            assert!(
+                dirty.pixel_count() < (400 * 300) / 3,
+                "partial dirty rect: {dirty:?}"
+            );
+        }
+        assert_eq!(
+            e.desktop.revision, rev_after_first,
+            "dragging keeps the committed scene revision stable"
+        );
+        // Pixel-identical to a fresh full render of the moved scene.
+        let mut fresh = engine();
+        fresh.set_tool(ToolKind::Select);
+        fresh.desktop.objects = e.desktop.objects.clone();
+        fresh.desktop.touch_revision();
+        let mut expected = tiny_skia::Pixmap::new(400, 300).unwrap();
+        fresh.render_active(&mut expected, Point::new(0.0, 0.0), (400, 300), &opts);
+        assert_eq!(
+            pm.data(),
+            expected.data(),
+            "transform overlay must be exact"
+        );
+        // Releasing commits the object into the scene and invalidates the cache once.
+        e.pointer_up(
+            PointerButton::Left,
+            Point::new(230.0, 190.0),
+            Mods::default(),
+            1100.0,
+            &NoScreen,
+        );
+        assert!(e.desktop.revision > rev_after_first);
+        let _ = dirty_first;
+        // Switching performance mode at runtime also works on the live engine.
+        e.set_performance_mode(PerformanceMode::EnergySaver);
+        assert_eq!(e.performance_mode(), PerformanceMode::EnergySaver);
     }
 
     #[test]

@@ -878,5 +878,10 @@
   "The desktop canvas has an invalid marker counter ({value})": "Masaüstü tuvalinde geçersiz bir işaretleyici sayacı var ({value})",
   "The panel canvas has an invalid marker counter ({value})": "Panel tuvalinde geçersiz bir işaretleyici sayacı var ({value})",
   "Session contains an invalid object (#{id}) in the desktop canvas": "Oturum, Masaüstü tuvalinde geçersiz bir nesne içeriyor (#{id})",
-  "Session contains an invalid object (#{id}) in the panel canvas": "Oturum, Panel tuvalinde geçersiz bir nesne içeriyor (#{id})"
+  "Session contains an invalid object (#{id}) in the panel canvas": "Oturum, Panel tuvalinde geçersiz bir nesne içeriyor (#{id})",
+  "Performance mode": "Performans modu",
+  "Balances animation smoothness against CPU, GPU and battery use while the overlay is active. Changes apply immediately.": "Kaplama etkinken animasyon akıcılığını CPU, GPU ve pil kullanımıyla dengeler. Değişiklikler hemen uygulanır.",
+  "Energy saver": "Enerji tasarrufu",
+  "Balanced": "Dengeli",
+  "Maximum performance": "Maksimum performans"
 }

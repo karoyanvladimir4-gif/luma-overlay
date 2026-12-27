@@ -878,5 +878,10 @@
   "The desktop canvas has an invalid marker counter ({value})": "Płótno Pulpit ma nieprawidłowy licznik znaczników ({value})",
   "The panel canvas has an invalid marker counter ({value})": "Płótno Panel ma nieprawidłowy licznik znaczników ({value})",
   "Session contains an invalid object (#{id}) in the desktop canvas": "Sesja zawiera nieprawidłowy obiekt (#{id}) na płótnie Pulpit",
-  "Session contains an invalid object (#{id}) in the panel canvas": "Sesja zawiera nieprawidłowy obiekt (#{id}) na płótnie Panel"
+  "Session contains an invalid object (#{id}) in the panel canvas": "Sesja zawiera nieprawidłowy obiekt (#{id}) na płótnie Panel",
+  "Performance mode": "Tryb wydajności",
+  "Balances animation smoothness against CPU, GPU and battery use while the overlay is active. Changes apply immediately.": "Równoważy płynność animacji z zużyciem procesora, karty graficznej i baterii, gdy nakładka jest aktywna. Zmiany działają natychmiast.",
+  "Energy saver": "Oszczędzanie energii",
+  "Balanced": "Zrównoważony",
+  "Maximum performance": "Maksymalna wydajność"
 }

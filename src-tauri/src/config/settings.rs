@@ -208,6 +208,117 @@ impl LogLevel {
     }
 }
 
+/// High-level active-overlay rendering/animation profile. The mode changes
+/// real runtime behaviour (animation cadence, adaptive quality, laser trail
+/// density, cache/memory policy) and can be switched without a restart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PerformanceMode {
+    /// Lowest CPU/GPU/RAM use: 30 fps animation cap, lightest effects, coarse
+    /// laser sampling, trimmed caches and quicker idle memory release.
+    EnergySaver,
+    /// Recommended: follows `target_fps`, full effects with adaptive quality
+    /// reduction (and cosmetic frame coalescing) only when frames run long.
+    #[default]
+    Balanced,
+    /// Highest smoothness: uses the display refresh rate when it is higher
+    /// than `target_fps`, denser laser sampling and finer fade buckets; the
+    /// adaptive governor trims overdraw but never halves the animation cadence.
+    MaxPerformance,
+}
+
+impl PerformanceMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            PerformanceMode::EnergySaver => "Energy saver",
+            PerformanceMode::Balanced => "Balanced",
+            PerformanceMode::MaxPerformance => "Maximum performance",
+        }
+    }
+
+    /// Effective animation/redraw cap for the active overlay.
+    pub fn effective_fps(self, target_fps: u32, refresh_hz: u32) -> f64 {
+        let target = (target_fps.clamp(15, 300)) as f64;
+        let refresh = if (24..=1000).contains(&refresh_hz) {
+            refresh_hz
+        } else {
+            60
+        };
+        match self {
+            PerformanceMode::EnergySaver => target.min(30.0),
+            PerformanceMode::Balanced => target,
+            PerformanceMode::MaxPerformance => target.max(refresh as f64).min(300.0),
+        }
+    }
+
+    /// Cosmetic effects (laser glow layers, supersampling) are always reduced.
+    pub fn reduces_effects(self) -> bool {
+        matches!(self, PerformanceMode::EnergySaver)
+    }
+
+    /// Whether the runtime's frame-time governor may engage for this mode.
+    pub fn adaptive_governor(self) -> bool {
+        !matches!(self, PerformanceMode::EnergySaver)
+    }
+
+    /// Balanced mode coalesces purely cosmetic animation frames to half
+    /// cadence while the adaptive governor is active. Energy saver already runs
+    /// at its (30 fps) animation cap; maximum performance never drops frames.
+    pub fn coalesces_cosmetic_when_slow(self) -> bool {
+        matches!(self, PerformanceMode::Balanced)
+    }
+
+    /// Energy saver anchors the next frame after the previous frame finished,
+    /// so a busy device never spins rendering back-to-back frames.
+    pub fn paces_after_completion(self) -> bool {
+        matches!(self, PerformanceMode::EnergySaver)
+    }
+
+    /// Maximum number of live laser trail samples retained.
+    pub fn laser_max_points(self) -> usize {
+        match self {
+            PerformanceMode::EnergySaver => 160,
+            PerformanceMode::Balanced => 320,
+            PerformanceMode::MaxPerformance => 512,
+        }
+    }
+
+    /// Minimum pointer travel (physical px) between laser trail samples.
+    pub fn laser_min_step_px(self) -> f32 {
+        match self {
+            PerformanceMode::EnergySaver => 4.0,
+            PerformanceMode::Balanced => 1.5,
+            PerformanceMode::MaxPerformance => 0.5,
+        }
+    }
+
+    /// Fade gradient buckets used to batch laser trail strokes.
+    pub fn laser_fade_buckets(self) -> usize {
+        match self {
+            PerformanceMode::EnergySaver => 5,
+            PerformanceMode::Balanced => 12,
+            PerformanceMode::MaxPerformance => 24,
+        }
+    }
+
+    /// How long warm full-screen backings are kept after the overlay closes.
+    pub fn idle_release_ms(self) -> f64 {
+        match self {
+            PerformanceMode::EnergySaver => 60_000.0,
+            PerformanceMode::Balanced | PerformanceMode::MaxPerformance => 600_000.0,
+        }
+    }
+
+    /// Thread-local path cache budget multiplier (derived render caches).
+    pub fn path_cache_scale(self) -> f32 {
+        match self {
+            PerformanceMode::EnergySaver => 0.5,
+            PerformanceMode::Balanced => 1.0,
+            PerformanceMode::MaxPerformance => 1.25,
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Section structs
 // ---------------------------------------------------------------------------
@@ -520,6 +631,8 @@ impl Default for AppearanceSettings {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PerformanceSettings {
+    /// Active-overlay animation/performance profile (energy / balanced / max).
+    pub mode: PerformanceMode,
     /// Redraw cap; also used for laser / hover animations (30, 60, 120 or 300).
     pub target_fps: u32,
     /// Soft limit on undo snapshots per canvas (5 – 2000).
@@ -532,6 +645,7 @@ pub struct PerformanceSettings {
 impl Default for PerformanceSettings {
     fn default() -> Self {
         Self {
+            mode: PerformanceMode::Balanced,
             target_fps: 60,
             max_undo_steps: 200,
             history_memory_mb: 64,
@@ -895,6 +1009,8 @@ impl AppSettings {
             }
         }
 
+        // `performance.mode` is a closed enum: serde rejects unknown values and
+        // the section fallback restores the default Balanced profile.
         self.performance.target_fps = match self.performance.target_fps {
             0..=35 => 30,
             36..=75 => 60,
@@ -1066,6 +1182,53 @@ mod tests {
             serde_json::from_str(r#"{"appearance":{"toolbar_orientation":"vertical"}}"#).unwrap();
         assert!(old.appearance.toolbar_show_actions);
         assert!(old.appearance.toolbar_show_font_controls);
+    }
+
+    #[test]
+    fn performance_mode_defaults_to_balanced_and_round_trips() {
+        let s = AppSettings::default();
+        assert_eq!(s.performance.mode, PerformanceMode::Balanced);
+        let json = serde_json::to_value(&s).unwrap();
+        assert_eq!(json["performance"]["mode"], "balanced");
+        // Every mode serialises in snake_case and survives load/sanitize.
+        for (mode, raw) in [
+            (PerformanceMode::EnergySaver, "energy_saver"),
+            (PerformanceMode::Balanced, "balanced"),
+            (PerformanceMode::MaxPerformance, "max_performance"),
+        ] {
+            assert_eq!(serde_json::to_value(mode).unwrap(), raw);
+            let mut parsed: AppSettings =
+                serde_json::from_str(&format!(r#"{{"performance":{{"mode":"{raw}"}}}}"#)).unwrap();
+            parsed.sanitize();
+            assert_eq!(parsed.performance.mode, mode);
+        }
+        // Older configs without `performance.mode` default to Balanced.
+        let old: AppSettings =
+            serde_json::from_str(r#"{"performance":{"target_fps":120}}"#).unwrap();
+        assert_eq!(old.performance.mode, PerformanceMode::Balanced);
+        assert_eq!(old.performance.target_fps, 120);
+    }
+
+    #[test]
+    fn performance_modes_have_distinct_runtime_profiles() {
+        use PerformanceMode::*;
+        assert_eq!(EnergySaver.effective_fps(120, 144), 30.0);
+        assert_eq!(Balanced.effective_fps(120, 144), 120.0);
+        assert_eq!(MaxPerformance.effective_fps(120, 144), 144.0);
+        assert_eq!(MaxPerformance.effective_fps(60, 60), 60.0);
+        assert!(EnergySaver.reduces_effects());
+        assert!(!Balanced.reduces_effects());
+        assert!(!MaxPerformance.reduces_effects());
+        assert!(!EnergySaver.adaptive_governor());
+        assert!(Balanced.adaptive_governor() && MaxPerformance.adaptive_governor());
+        assert!(Balanced.coalesces_cosmetic_when_slow());
+        assert!(!MaxPerformance.coalesces_cosmetic_when_slow());
+        assert!(EnergySaver.paces_after_completion());
+        assert!(!Balanced.paces_after_completion());
+        assert!(EnergySaver.laser_max_points() < Balanced.laser_max_points());
+        assert!(Balanced.laser_max_points() < MaxPerformance.laser_max_points());
+        assert!(EnergySaver.idle_release_ms() < Balanced.idle_release_ms());
+        assert!(EnergySaver.path_cache_scale() < Balanced.path_cache_scale());
     }
 
     #[test]

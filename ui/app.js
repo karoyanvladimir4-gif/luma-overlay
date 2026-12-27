@@ -1904,6 +1904,7 @@
       ${pageHead("Performance", "Luma renders only when pixels change and sleeps completely while idle.")}
       <div class="section-label">Rendering</div>
       <div class="card">
+        ${rowHtml("Performance mode", "Balances animation smoothness against CPU, GPU and battery use while the overlay is active. Changes apply immediately.", segHtml("performance.mode", p.mode || "balanced", [{ value: "energy_saver", label: t("Energy saver", "Energy saver") }, { value: "balanced", label: t("Balanced", "Balanced") }, { value: "max_performance", label: t("Maximum performance", "Maximum performance") }]), { className: "stack" })}
         ${rowHtml("Target frame rate", "Caps how often the overlay redraws while you draw and animates laser trails. Higher rates feel smoother on fast displays and cost more CPU.", segHtml("performance.target_fps", p.target_fps, [{ value: 30, label: t("30 fps", "30 fps") }, { value: 60, label: t("60 fps", "60 fps") }, { value: 120, label: t("120 fps", "120 fps") }, { value: 300, label: t("300 fps", "300 fps") }]))}
         ${rowHtml("Undo history", "How many undo steps each canvas (desktop and panel) keeps in memory. Scene snapshots are small vectors.", rangeHtml("performance.max_undo_steps", { min: 5, max: 2000, step: 5, suffix: t(" steps", " steps"), width: 180 }))}
         ${rowHtml("History memory", "Maximum memory budget for undo history per canvas. Older snapshots are evicted when the limit is reached.", rangeHtml("performance.history_memory_mb", { min: 8, max: 1024, step: 8, suffix: " MB", width: 180 }))}
@@ -1911,6 +1912,7 @@
       <div class="section-label">Live diagnostics</div>
       <div class="card">
         <div class="stat-row">
+          <div><div class="stat-v">${esc(p.mode === "energy_saver" ? t("Energy saver", "Energy saver") : p.mode === "max_performance" ? t("Maximum performance", "Maximum performance") : t("Balanced", "Balanced"))}</div><div class="stat-k">${esc(t("Performance mode", "Performance mode"))}</div></div>
           <div><div class="stat-v">${tf("{value} fps", { value: p.target_fps })}</div><div class="stat-k">Target frame rate</div></div>
           <div><div class="stat-v" data-live="frame-ms">${r.frame_ms ? r.frame_ms.toFixed(1) : "0.0"} ms</div><div class="stat-k">Last frame raster time</div></div>
           <div><div class="stat-v">${r.object_count || 0}</div><div class="stat-k">Objects on canvas</div></div>

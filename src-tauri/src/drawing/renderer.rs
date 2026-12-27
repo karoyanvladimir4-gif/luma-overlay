@@ -257,20 +257,61 @@ fn tile_count(w_px: f32, h_px: f32) -> u32 {
     }
 }
 
+/// Per-frame render quality resolved from the performance mode and the
+/// adaptive frame-time governor. Drives cosmetic overdraw (laser glow layers,
+/// oversized text/sticky supersampling) and laser fade batching.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RenderQuality {
+    pub reduced_effects: bool,
+    /// Number of alpha buckets used to batch laser trail segments.
+    pub laser_fade_buckets: usize,
+    /// Glow stroke layers drawn around the laser core (0, 1 or 2).
+    pub laser_glow_layers: u8,
+}
+
+impl Default for RenderQuality {
+    fn default() -> Self {
+        Self {
+            reduced_effects: false,
+            laser_fade_buckets: 12,
+            laser_glow_layers: 2,
+        }
+    }
+}
+
 thread_local! {
-    /// Adaptive-quality switch: when frame times exceed budget, cosmetic
-    /// overdraw (laser glow layers, oversized text/sticky supersampling) is
-    /// reduced instead of letting frames pile up.
-    static REDUCED_EFFECTS: Cell<bool> = const { Cell::new(false) };
+    /// Adaptive-quality / performance-mode switch: when frame times exceed
+    /// budget, or the energy-saving profile is selected, cosmetic overdraw
+    /// (laser glow layers, oversized text/sticky supersampling) is reduced.
+    static RENDER_QUALITY: Cell<RenderQuality> = const { Cell::new(RenderQuality {
+        reduced_effects: false,
+        laser_fade_buckets: 12,
+        laser_glow_layers: 2,
+    }) };
+}
+
+/// Set the complete render quality profile for the current thread/frame.
+pub fn set_render_quality(quality: RenderQuality) {
+    RENDER_QUALITY.with(|cell| cell.set(quality));
+}
+
+/// Current render quality profile.
+pub fn render_quality() -> RenderQuality {
+    RENDER_QUALITY.with(|cell| cell.get())
 }
 
 /// Enable/disable the cosmetic-effect reduction used by adaptive quality.
 pub fn set_reduced_effects(reduced: bool) {
-    REDUCED_EFFECTS.with(|cell| cell.set(reduced));
+    RENDER_QUALITY.with(|cell| {
+        let mut q = cell.get();
+        q.reduced_effects = reduced;
+        q.laser_glow_layers = if reduced { 0 } else { 2 };
+        cell.set(q);
+    });
 }
 
 fn reduced_effects() -> bool {
-    REDUCED_EFFECTS.with(|cell| cell.get())
+    RENDER_QUALITY.with(|cell| cell.get().reduced_effects)
 }
 
 /// Pick the internal layer scale `k` (layer pixels per output pixel, 0 < k ≤ 1):
@@ -400,11 +441,26 @@ pub fn render_objects_layer(
     include: Option<&[usize]>,
     ctx: &RenderCtx,
 ) {
+    render_objects_layer_excluding(pixmap, objects, include, &[], ctx);
+}
+
+/// Like [`render_objects_layer`], but `exclude` (sorted object ids) skips
+/// objects rendered separately as a transform overlay during an active
+/// drag/resize/rotate gesture.
+pub fn render_objects_layer_excluding(
+    pixmap: &mut Pixmap,
+    objects: &[Object],
+    include: Option<&[usize]>,
+    exclude: &[u64],
+    ctx: &RenderCtx,
+) {
+    let excluded =
+        |obj: &Object| -> bool { !exclude.is_empty() && exclude.binary_search(&obj.id).is_ok() };
     match include {
         Some(indices) => {
             for &idx in indices {
                 if let Some(obj) = objects.get(idx) {
-                    if !matches!(obj.geometry, ObjectGeometry::Spotlight(_)) {
+                    if !matches!(obj.geometry, ObjectGeometry::Spotlight(_)) && !excluded(obj) {
                         render_object(pixmap, obj, ctx);
                     }
                 }
@@ -412,7 +468,7 @@ pub fn render_objects_layer(
         }
         None => {
             for obj in objects {
-                if !matches!(obj.geometry, ObjectGeometry::Spotlight(_)) {
+                if !matches!(obj.geometry, ObjectGeometry::Spotlight(_)) && !excluded(obj) {
                     render_object(pixmap, obj, ctx);
                 }
             }
@@ -727,6 +783,26 @@ pub fn set_path_cache_budgets(smooth: usize, ribbon: usize, shape: usize, grain:
         c.ribbon.set_budget(ribbon, 256);
         c.shape.set_budget(shape, 256);
         c.grain.set_budget(grain, 256);
+    });
+}
+
+/// Scale the thread-local derived-path cache budgets with the active
+/// performance profile. Energy saver shrinks them (less RAM, eager eviction);
+/// maximum performance keeps a slightly larger warm set for complex scenes.
+/// Existing entries are evicted immediately when the budget shrinks.
+pub fn set_path_cache_scale(scale: f32) {
+    let s = if scale.is_finite() {
+        scale.clamp(0.25, 2.0)
+    } else {
+        1.0
+    };
+    let bytes = |base: usize| -> usize { ((base as f32 * s) as usize).max(64 * 1024) };
+    PATH_CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        c.smooth.set_budget(bytes(4 * 1024 * 1024), 256);
+        c.ribbon.set_budget(bytes(6 * 1024 * 1024), 256);
+        c.shape.set_budget(bytes(2 * 1024 * 1024), 256);
+        c.grain.set_budget(bytes(2 * 1024 * 1024), 256);
     });
 }
 
@@ -1914,7 +1990,20 @@ pub struct LaserPoint {
 pub const LASER_LIFETIME_MS: f64 = 650.0;
 
 /// Draw the transient laser pointer (glow + bright core), fading over 650 ms.
+///
+/// Segments are grouped into a small number of fade buckets and stroked as
+/// long polylines instead of one path per segment (which previously issued
+/// up to 512 × 3 stroke calls per frame and dropped active-mode animation to
+/// ~15–20 fps). The glow + core look is preserved; only the alpha gradient
+/// between neighbouring segments is quantised to `quality.laser_fade_buckets`.
 pub fn render_laser(pixmap: &mut Pixmap, points: &[LaserPoint], ctx: &RenderCtx, now_ms: f64) {
+    let quality = render_quality();
+    let buckets = quality.laser_fade_buckets.clamp(1, 64);
+    let glow_layers = if quality.reduced_effects {
+        0
+    } else {
+        quality.laser_glow_layers.min(2)
+    };
     let to_px = |p: &LaserPoint| -> Point {
         let q = map_to_px(ctx, Point::new(p.x, p.y));
         Point::new(q.x, q.y)
@@ -1923,80 +2012,100 @@ pub fn render_laser(pixmap: &mut Pixmap, points: &[LaserPoint], ctx: &RenderCtx,
         let age = ((now_ms - p.time_ms).max(0.0) / LASER_LIFETIME_MS) as f32;
         (1.0 - age).clamp(0.0, 1.0).powf(1.4)
     };
-    let mut prev: Option<LaserPoint> = None;
-    let mut last_alive: Option<LaserPoint> = None;
+    let mut builders: Vec<Option<PathBuilder>> = (0..buckets).map(|_| None).collect();
+    let mut ends: Vec<Option<(f32, f32)>> = vec![None; buckets];
+    let mut prev: Option<(Point, f32)> = None;
+    let mut last_alive: Option<(Point, f32)> = None;
     for &p in points {
         let age = now_ms - p.time_ms;
         if !age.is_finite() || age >= LASER_LIFETIME_MS {
             continue;
         }
-        last_alive = Some(p);
-        if let Some(a_raw) = prev {
-            let a = to_px(&a_raw);
-            let b = to_px(&p);
-            if a.distance(b) >= 0.2 {
-                let f = fade(&p).min(fade(&a_raw)).max(fade(&p) * 0.85);
-                if f > 0.01 {
-                    let mut pb = PathBuilder::new();
-                    pb.move_to(a.x, a.y);
-                    pb.line_to(b.x, b.y);
-                    let low = reduced_effects();
-                    if let Some(path) = pb.finish() {
-                        if !low {
-                            let glow = Stroke {
-                                width: 18.0,
-                                line_cap: LineCap::Round,
-                                line_join: LineJoin::Round,
-                                miter_limit: 4.0,
-                                dash: None,
-                            };
-                            pixmap.stroke_path(
-                                &path,
-                                &blend_paint([255, 59, 48], 0.16 * f, BlendMode::Plus),
-                                &glow,
-                                Transform::identity(),
-                                None,
-                            );
-                            let mid = Stroke {
-                                width: 9.0,
-                                line_cap: LineCap::Round,
-                                line_join: LineJoin::Round,
-                                miter_limit: 4.0,
-                                dash: None,
-                            };
-                            pixmap.stroke_path(
-                                &path,
-                                &blend_paint([255, 90, 74], 0.36 * f, BlendMode::Plus),
-                                &mid,
-                                Transform::identity(),
-                                None,
-                            );
-                        }
-                        let core = Stroke {
-                            width: 4.0,
-                            line_cap: LineCap::Round,
-                            line_join: LineJoin::Round,
-                            miter_limit: 4.0,
-                            dash: None,
-                        };
-                        pixmap.stroke_path(
-                            &path,
-                            &solid_paint([255, 236, 228], 0.92 * f),
-                            &core,
-                            Transform::identity(),
-                            None,
-                        );
+        let px = to_px(&p);
+        let f = fade(&p);
+        last_alive = Some((px, f));
+        if let Some((a, fa)) = prev {
+            if a.distance(px) >= 0.2 {
+                let seg_fade = f.min(fa).max(f * 0.85);
+                if seg_fade > 0.01 {
+                    // Bright segments fall into low bucket indices; each bucket
+                    // holds a contiguous run of the trail, so consecutive
+                    // segments connect into one subpath.
+                    let idx = (((1.0 - seg_fade.clamp(0.0, 1.0)) * buckets as f32).floor()
+                        as usize)
+                        .min(buckets - 1);
+                    let pb = builders[idx].get_or_insert_with(PathBuilder::new);
+                    let continuous = ends[idx].is_some_and(|(ex, ey)| {
+                        (ex - a.x).abs() <= 0.05 && (ey - a.y).abs() <= 0.05
+                    });
+                    if continuous {
+                        pb.line_to(px.x, px.y);
+                    } else {
+                        pb.move_to(a.x, a.y);
+                        pb.line_to(px.x, px.y);
                     }
+                    ends[idx] = Some((px.x, px.y));
                 }
             }
         }
-        prev = Some(p);
+        prev = Some((px, f));
+    }
+    for (idx, builder) in builders.into_iter().enumerate() {
+        let Some(pb) = builder else { continue };
+        let Some(path) = pb.finish() else { continue };
+        // Representative fade of the bucket (midpoint), clamped to 0..1.
+        let f = (1.0 - (idx as f32 + 0.5) / buckets as f32).clamp(0.0, 1.0);
+        if glow_layers >= 2 {
+            let glow = Stroke {
+                width: 18.0,
+                line_cap: LineCap::Round,
+                line_join: LineJoin::Round,
+                miter_limit: 4.0,
+                dash: None,
+            };
+            pixmap.stroke_path(
+                &path,
+                &blend_paint([255, 59, 48], 0.16 * f, BlendMode::Plus),
+                &glow,
+                Transform::identity(),
+                None,
+            );
+        }
+        if glow_layers >= 1 {
+            let mid = Stroke {
+                width: 9.0,
+                line_cap: LineCap::Round,
+                line_join: LineJoin::Round,
+                miter_limit: 4.0,
+                dash: None,
+            };
+            pixmap.stroke_path(
+                &path,
+                &blend_paint([255, 90, 74], 0.36 * f, BlendMode::Plus),
+                &mid,
+                Transform::identity(),
+                None,
+            );
+        }
+        let core = Stroke {
+            width: 4.0,
+            line_cap: LineCap::Round,
+            line_join: LineJoin::Round,
+            miter_limit: 4.0,
+            dash: None,
+        };
+        pixmap.stroke_path(
+            &path,
+            &solid_paint([255, 236, 228], 0.92 * f),
+            &core,
+            Transform::identity(),
+            None,
+        );
     }
 
     // Bright pointer head (last alive point), no allocation for the trail.
-    if let Some(last) = last_alive {
-        let p = to_px(&last);
-        let f = fade(&last).max(0.35);
+    if let Some((p, head_fade)) = last_alive {
+        let f = head_fade.max(0.35);
         if let Some(glow) = circle_path_px(p.x, p.y, 19.0) {
             pixmap.fill_path(
                 &glow,

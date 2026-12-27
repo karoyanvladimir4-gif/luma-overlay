@@ -878,5 +878,10 @@
   "The desktop canvas has an invalid marker counter ({value})": "桌面画布的标记计数器无效（{value}）",
   "The panel canvas has an invalid marker counter ({value})": "面板画布的标记计数器无效（{value}）",
   "Session contains an invalid object (#{id}) in the desktop canvas": "会话在桌面画布中包含无效对象（#{id}）",
-  "Session contains an invalid object (#{id}) in the panel canvas": "会话在面板画布中包含无效对象（#{id}）"
+  "Session contains an invalid object (#{id}) in the panel canvas": "会话在面板画布中包含无效对象（#{id}）",
+  "Performance mode": "性能模式",
+  "Balances animation smoothness against CPU, GPU and battery use while the overlay is active. Changes apply immediately.": "在叠加层启用时平衡动画流畅度与 CPU、GPU 和电池消耗。更改会立即生效。",
+  "Energy saver": "节能",
+  "Balanced": "均衡",
+  "Maximum performance": "最高性能"
 }

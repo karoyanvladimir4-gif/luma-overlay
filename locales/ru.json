@@ -878,5 +878,10 @@
   "The desktop canvas has an invalid marker counter ({value})": "Холст «Рабочий стол» имеет недопустимый счётчик маркеров ({value})",
   "The panel canvas has an invalid marker counter ({value})": "Холст «Панель» имеет недопустимый счётчик маркеров ({value})",
   "Session contains an invalid object (#{id}) in the desktop canvas": "Сессия содержит недопустимый объект (#{id}) на холсте «Рабочий стол»",
-  "Session contains an invalid object (#{id}) in the panel canvas": "Сессия содержит недопустимый объект (#{id}) на холсте «Панель»"
+  "Session contains an invalid object (#{id}) in the panel canvas": "Сессия содержит недопустимый объект (#{id}) на холсте «Панель»",
+  "Performance mode": "Режим производительности",
+  "Balances animation smoothness against CPU, GPU and battery use while the overlay is active. Changes apply immediately.": "Балансирует плавность анимации и расход CPU, GPU и батареи, пока оверлей активен. Изменения применяются сразу.",
+  "Energy saver": "Энергосбережение",
+  "Balanced": "Сбалансированный",
+  "Maximum performance": "Максимальная производительность"
 }

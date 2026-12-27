@@ -878,5 +878,10 @@
   "The desktop canvas has an invalid marker counter ({value})": "Die Desktop-Leinwand hat einen ungültigen Markierungszähler ({value})",
   "The panel canvas has an invalid marker counter ({value})": "Die Panel-Leinwand hat einen ungültigen Markierungszähler ({value})",
   "Session contains an invalid object (#{id}) in the desktop canvas": "Die Sitzung enthält ein ungültiges Objekt (#{id}) auf der Desktop-Leinwand",
-  "Session contains an invalid object (#{id}) in the panel canvas": "Die Sitzung enthält ein ungültiges Objekt (#{id}) auf der Panel-Leinwand"
+  "Session contains an invalid object (#{id}) in the panel canvas": "Die Sitzung enthält ein ungültiges Objekt (#{id}) auf der Panel-Leinwand",
+  "Performance mode": "Leistungsmodus",
+  "Balances animation smoothness against CPU, GPU and battery use while the overlay is active. Changes apply immediately.": "Gleicht die Animationsflüssigkeit mit CPU-, GPU- und Akkuverbrauch ab, solange das Overlay aktiv ist. Änderungen wirken sofort.",
+  "Energy saver": "Energiesparen",
+  "Balanced": "Ausgewogen",
+  "Maximum performance": "Maximale Leistung"
 }
