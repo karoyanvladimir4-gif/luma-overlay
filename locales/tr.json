@@ -883,5 +883,16 @@
   "Balances animation smoothness against CPU, GPU and battery use while the overlay is active. Changes apply immediately.": "Kaplama etkinken animasyon akıcılığını CPU, GPU ve pil kullanımıyla dengeler. Değişiklikler hemen uygulanır.",
   "Energy saver": "Enerji tasarrufu",
   "Balanced": "Dengeli",
-  "Maximum performance": "Maksimum performans"
+  "Maximum performance": "Maksimum performans",
+  "Shape recognition base": "Şekil tanıma tabanı",
+  "Correction power": "Düzeltme gücü",
+  "Recognition algorithm": "Tanıma algoritması",
+  "User / Geometric": "Kullanıcı / Geometrik",
+  "Engineering / Invariant": "Mühendislik / Değişmez",
+  "Power light": "Hafif",
+  "Power medium": "Orta",
+  "Power ultra": "Aşırı",
+  "Algorithm geometric": "Geometrik",
+  "Algorithm vector invariant": "Vektör değişmez",
+  "Algorithm multi candidate": "Çoklu aday"
 }

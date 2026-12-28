@@ -2,6 +2,7 @@
 //! consumed by the runtime – there are no decorative settings.
 
 use crate::drawing::objects::ToolKind;
+use crate::drawing::shape_catalog::{ShapeAlgorithm, ShapeBaseId, ShapePower};
 use crate::hotkeys::actions::{default_bindings, HotkeyAction};
 use serde::de::Error as _;
 use serde::{Deserialize, Serialize};
@@ -20,6 +21,14 @@ pub const MAX_TARGET_PROCESS_LEN: usize = 512;
 pub const MAX_FONT_FAMILY_LEN: usize = 128;
 /// Persisted panel/toolbar coordinates are clamped to ±this many pixels.
 pub const MAX_SAVED_POSITION: f32 = 100_000.0;
+/// Smart shape recognition: hold-still time before a drawn stroke turns into a
+/// clean geometric shape. Default is the Apple Notes-like 600 ms; the slider
+/// allows fine-tuning around the 500–700 ms sweet spot.
+pub const DEFAULT_AUTO_SHAPE_HOLD_MS: u32 = 600;
+pub const AUTO_SHAPE_HOLD_MIN_MS: u32 = 250;
+pub const AUTO_SHAPE_HOLD_MAX_MS: u32 = 3000;
+/// Hold time used by releases up to 1.2.1 (so old default configs migrate).
+const LEGACY_AUTO_SHAPE_HOLD_MS: u32 = 4000;
 
 // ---------------------------------------------------------------------------
 // Enums
@@ -461,6 +470,12 @@ pub struct DrawingSettings {
     pub auto_shape_enabled: bool,
     /// Hold time (milliseconds) before auto shape recognition triggers.
     pub auto_shape_hold_ms: u32,
+    /// Smart-shape power mode: light / medium / ultra.
+    pub shape_power: ShapePower,
+    /// Smart-shape algorithm: geometric / vector_invariant / multi_candidate.
+    pub shape_algo: ShapeAlgorithm,
+    /// Smart-shape base: base_user_geometry / base_pro_invariant.
+    pub shape_base: ShapeBaseId,
     /// Use stylus pressure (graphics tablets) to modulate stroke width.
     pub pen_pressure_enabled: bool,
     /// Exponent applied to raw pen pressure (1.0 linear, <1 softer, >1 firmer).
@@ -507,7 +522,10 @@ impl Default for DrawingSettings {
             ],
             clear_on_deactivate: false,
             auto_shape_enabled: true,
-            auto_shape_hold_ms: 4000,
+            auto_shape_hold_ms: DEFAULT_AUTO_SHAPE_HOLD_MS,
+            shape_power: ShapePower::Medium,
+            shape_algo: ShapeAlgorithm::VectorInvariant,
+            shape_base: ShapeBaseId::BaseUserGeometry,
             pen_pressure_enabled: true,
             pen_pressure_curve: 1.0,
             snap_to_grid: false,
@@ -955,7 +973,9 @@ impl AppSettings {
         };
         d.font_size = clamp_finite(d.font_size, 8.0, 300.0, 28.0);
         d.grid_size = clamp_finite(d.grid_size, 16.0, 512.0, 64.0);
-        d.auto_shape_hold_ms = d.auto_shape_hold_ms.clamp(1000, 8000);
+        d.auto_shape_hold_ms = d
+            .auto_shape_hold_ms
+            .clamp(AUTO_SHAPE_HOLD_MIN_MS, AUTO_SHAPE_HOLD_MAX_MS);
         d.pen_pressure_curve = clamp_finite(d.pen_pressure_curve, 0.3, 3.0, 1.0);
         d.recent_colors = d
             .recent_colors
@@ -1131,6 +1151,12 @@ impl AppSettings {
         let migrated = from_version < SETTINGS_VERSION;
         if from_version < 2 && !had_first_run {
             settings.general.first_run_done = true;
+        }
+        // Older builds shipped with a 4000 ms default hold time. Move that
+        // untouched default to the new 600 ms smart-shape hold so existing
+        // users get the Notes-like gesture right after updating.
+        if settings.drawing.auto_shape_hold_ms == LEGACY_AUTO_SHAPE_HOLD_MS {
+            settings.drawing.auto_shape_hold_ms = DEFAULT_AUTO_SHAPE_HOLD_MS;
         }
         settings.sanitize();
         Ok(DeserializedSettings {
@@ -1682,5 +1708,85 @@ mod tests {
             "version": SETTINGS_VERSION + 1
         }))
         .is_err());
+    }
+
+    #[test]
+    fn smart_shape_hold_defaults_to_notes_like_600ms_and_migrates_legacy_default() {
+        let defaults = AppSettings::default();
+        assert!(defaults.drawing.auto_shape_enabled);
+        assert_eq!(
+            defaults.drawing.auto_shape_hold_ms,
+            DEFAULT_AUTO_SHAPE_HOLD_MS
+        );
+        assert!(
+            (500..=700).contains(&defaults.drawing.auto_shape_hold_ms),
+            "default hold window matches the 500–700 ms Apple Notes feel"
+        );
+
+        // The old 4000 ms default migrates to the new smart-shape default so
+        // existing installations get the gesture immediately after updating.
+        let (legacy, _) = AppSettings::from_json_value(serde_json::json!({
+            "version": 2,
+            "drawing": { "auto_shape_hold_ms": 4000 }
+        }))
+        .unwrap();
+        assert_eq!(
+            legacy.drawing.auto_shape_hold_ms,
+            DEFAULT_AUTO_SHAPE_HOLD_MS
+        );
+
+        // A user-chosen hold time is preserved; out-of-range values clamp.
+        let (custom, _) = AppSettings::from_json_value(serde_json::json!({
+            "version": 2,
+            "drawing": { "auto_shape_hold_ms": 1200 }
+        }))
+        .unwrap();
+        assert_eq!(custom.drawing.auto_shape_hold_ms, 1200);
+        let (low, _) = AppSettings::from_json_value(serde_json::json!({
+            "version": 2,
+            "drawing": { "auto_shape_hold_ms": 10 }
+        }))
+        .unwrap();
+        assert_eq!(low.drawing.auto_shape_hold_ms, AUTO_SHAPE_HOLD_MIN_MS);
+        let (high, _) = AppSettings::from_json_value(serde_json::json!({
+            "version": 2,
+            "drawing": { "auto_shape_hold_ms": 99999 }
+        }))
+        .unwrap();
+        assert_eq!(high.drawing.auto_shape_hold_ms, AUTO_SHAPE_HOLD_MAX_MS);
+    }
+
+    #[test]
+    fn shape_recognition_base_power_and_algo_settings_round_trip() {
+        let defaults = AppSettings::default();
+        assert_eq!(defaults.drawing.shape_power, ShapePower::Medium);
+        assert_eq!(defaults.drawing.shape_algo, ShapeAlgorithm::VectorInvariant);
+        assert_eq!(defaults.drawing.shape_base, ShapeBaseId::BaseUserGeometry);
+
+        let (custom, _) = AppSettings::from_json_value(serde_json::json!({
+            "version": 2,
+            "drawing": {
+                "shape_power": "ultra",
+                "shape_algo": "multi_candidate",
+                "shape_base": "base_pro_invariant"
+            }
+        }))
+        .unwrap();
+        assert_eq!(custom.drawing.shape_power, ShapePower::Ultra);
+        assert_eq!(custom.drawing.shape_algo, ShapeAlgorithm::MultiCandidate);
+        assert_eq!(custom.drawing.shape_base, ShapeBaseId::BaseProInvariant);
+        let json = serde_json::to_string(&custom).unwrap();
+        assert!(json.contains("\"shape_power\":\"ultra\""));
+        assert!(json.contains("\"shape_algo\":\"multi_candidate\""));
+        assert!(json.contains("\"shape_base\":\"base_pro_invariant\""));
+        // Old configs without these fields fall back to defaults.
+        let (old, _) = AppSettings::from_json_value(serde_json::json!({
+            "version": 2,
+            "drawing": { "auto_shape_hold_ms": 600 }
+        }))
+        .unwrap();
+        assert_eq!(old.drawing.shape_power, ShapePower::Medium);
+        assert_eq!(old.drawing.shape_algo, ShapeAlgorithm::VectorInvariant);
+        assert_eq!(old.drawing.shape_base, ShapeBaseId::BaseUserGeometry);
     }
 }

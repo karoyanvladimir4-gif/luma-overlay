@@ -17,14 +17,16 @@
 //!    eraser tip auto-switch, barrel-button pan and palm rejection.
 
 use luma_overlay_lib::config::settings::AppSettings;
-use luma_overlay_lib::drawing::engine::{Engine, Mods, NoScreen, PointerButton};
+use luma_overlay_lib::drawing::engine::{CanvasKind, Engine, Mods, NoScreen, PointerButton};
 use luma_overlay_lib::drawing::geometry::{Point, Rect};
 use luma_overlay_lib::drawing::objects::{
-    FreehandKind, Object, ObjectGeometry, StrokeData, StrokePoint, TipShape, ToolKind,
+    FreehandKind, Object, ObjectGeometry, ShapeGeometry, ShapeKind, StrokeData, StrokePoint,
+    TipShape, ToolKind,
 };
 use luma_overlay_lib::drawing::renderer::{render_scene, RenderCtx};
 use luma_overlay_lib::drawing::stroke::StrokeSmoother;
 use luma_overlay_lib::drawing::text::FontStore;
+use luma_overlay_lib::tablet::{PointerEventInfo, TabletPointerState};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use tiny_skia::{Pixmap, Transform};
@@ -347,6 +349,81 @@ fn tablet_settings_default_on_and_round_trip() {
     assert!(!back.drawing.pen_barrel_pan);
     assert!(!back.drawing.pen_tilt_enabled);
     assert!(!back.drawing.pen_palm_rejection);
+}
+
+#[test]
+fn touch_contact_hold_triggers_smart_shape_recognition() {
+    // Windows delivers finger input through WM_POINTER. The runtime maps the
+    // contact through TabletPointerState into the same engine pointer events
+    // used by the mouse; this test drives that exact sequence for a hold at
+    // the end of a touch stroke.
+    let mut e = engine_with(ToolKind::Pen, |s| {
+        s.drawing.auto_shape_enabled = true;
+        s.drawing.auto_shape_hold_ms = 600;
+        s.mouse.tap_guard_enabled = false;
+    });
+    let touch = |id: u32, screen: Point| PointerEventInfo {
+        pointer_id: id,
+        screen,
+        is_pen: false,
+        is_pen_or_touch: true,
+        contact: true,
+        in_range: true,
+        pressure: None,
+        tilt: None,
+        eraser: false,
+        barrel: false,
+    };
+    let mut tablet = TabletPointerState::default();
+    let down = touch(42, Point::new(80.0, 260.0));
+    let button = tablet
+        .begin_contact(&down, true, true)
+        .expect("first touch contact owns the gesture");
+    assert_eq!(button, PointerButton::Left, "touch draws like left mouse");
+    assert!(!tablet.palm_rejects_touch(&down, e.params.pen_palm_rejection));
+    assert!(!tablet.wants_eraser(&down, e.params.pen_eraser_tip, e.params.tool));
+    e.pointer_down(button, down.screen, Mods::default(), 1000.0, &NoScreen);
+    // Second finger must be ignored while the first owns the gesture.
+    assert!(tablet
+        .begin_contact(&touch(43, Point::new(20.0, 20.0)), true, true)
+        .is_none());
+
+    let mut t = 1000.0;
+    let mut last = down.screen;
+    for i in 1..=24 {
+        let u = i as f32 / 24.0;
+        let p = Point::new(
+            80.0 + 340.0 * u,
+            260.0 + 4.0 * (u * std::f32::consts::TAU * 1.3).sin(),
+        );
+        t += 10.0;
+        assert!(tablet.matches_pointer(42));
+        e.pointer_move(p, Mods::default(), t);
+        last = p;
+    }
+    // Finger stays on the glass: the frame timer recognises without moves.
+    assert_eq!(e.auto_shape_tick(t + 300.0), None, "brief touch pause");
+    assert_eq!(
+        e.auto_shape_tick(t + 620.0),
+        Some(CanvasKind::Desktop),
+        "touch hold at the stroke end recognises the shape"
+    );
+    e.pointer_up(button, last, Mods::default(), t + 660.0, &NoScreen);
+    let _ = tablet.clear_contact();
+    assert!(!tablet.is_active());
+    assert_eq!(e.desktop.objects.len(), 1);
+    match &e.desktop.objects[0].geometry {
+        ObjectGeometry::Shape(sd) => {
+            assert_eq!(sd.kind, ShapeKind::Line);
+            match &sd.geometry {
+                ShapeGeometry::Line { start, end } => {
+                    assert_eq!(start.y, end.y, "touch line snaps perfectly horizontal");
+                }
+                other => panic!("expected line geometry, got {other:?}"),
+            }
+        }
+        other => panic!("expected recognised touch shape, got {other:?}"),
+    }
 }
 
 fn repo_root() -> PathBuf {

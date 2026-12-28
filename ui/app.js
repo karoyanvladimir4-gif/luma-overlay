@@ -1489,6 +1489,20 @@
     const isFreehandBrush = d.tool === "brush";
     const tipOpts = [{ value: "auto", label: "Auto" }, { value: "round", label: "Round" }, { value: "flat", label: "Flat" }];
     const alignOpts = [{ value: "left", label: "Left" }, { value: "center", label: "Centre" }, { value: "right", label: "Right" }];
+    const shapeBaseOpts = [
+      { value: "base_user_geometry", label: t("User / Geometric", "User / Geometric") },
+      { value: "base_pro_invariant", label: t("Engineering / Invariant", "Engineering / Invariant") },
+    ];
+    const shapePowerOpts = [
+      { value: "light", label: t("Power light", "Light"), disabled: !d.auto_shape_enabled },
+      { value: "medium", label: t("Power medium", "Medium"), disabled: !d.auto_shape_enabled },
+      { value: "ultra", label: t("Power ultra", "Ultra"), disabled: !d.auto_shape_enabled },
+    ];
+    const shapeAlgoOpts = [
+      { value: "geometric", label: t("Algorithm geometric", "Geometric"), disabled: !d.auto_shape_enabled },
+      { value: "vector_invariant", label: t("Algorithm vector invariant", "Vector invariant"), disabled: !d.auto_shape_enabled },
+      { value: "multi_candidate", label: t("Algorithm multi candidate", "Multi candidate"), disabled: !d.auto_shape_enabled },
+    ];
     const toolOpts = TOOLS.map((t) => `<option value="${t.id}" ${d.tool === t.id ? "selected" : ""}>${esc(t.label)}</option>`).join("");
     return `
       ${pageHead("Drawing", "Defaults for every tool. Each change takes effect immediately on the overlay and on the floating toolbar.")}
@@ -1513,7 +1527,10 @@
       <div class="section-label">Stroke feel</div>
       <div class="card">
         ${rowHtml("Input smoothing", "Stabilises shaky mouse and touchpad input. Slow, precise movements are smoothed more; fast sweeps stay responsive. 0% follows raw pointer samples.", rangeHtml("drawing.smoothing", { min: 0, max: 1, step: 0.01, mul: 100, suffix: "%", width: 200 }))}
-        ${rowHtml("Auto-align shapes", "If you draw a line or shape and hold the pointer still, Luma converts it into a clean geometric shape (line, rectangle, circle, ellipse, triangle).", switchHtml("drawing.auto_shape_enabled", d.auto_shape_enabled))}
+        ${rowHtml("Auto-align shapes", "Smart shape recognition over 112 shapes (lines, arrows, polygons, stars, heart, drop, cloud, spiral, ring, Reuleaux shapes, lemniscate, cardioid, superellipse, cube/cylinder/cone projections and more): draw freehand and hold the pointer still at the last point (~600 ms). Luma smoothly morphs the stroke into a clean shape; if two candidates are close, a compact chooser appears. Release immediately to keep the freehand stroke; Undo restores the raw contour.", switchHtml("drawing.auto_shape_enabled", d.auto_shape_enabled))}
+        ${rowHtml("Shape recognition base", "Choose the shape database: <b>User / Geometric</b> is a compact, human-readable base with simple tolerance rules; <b>Engineering / Invariant</b> uses Fourier/radial/turning descriptors, per-algorithm weights, confusion penalties and multi-candidate metadata.", segHtml("drawing.shape_base", d.shape_base, shapeBaseOpts))}
+        ${rowHtml("Correction power", "<b>Light</b> fixes only obvious tremor and tiny gaps (strict match). <b>Medium</b> straightens angles, sides, proportions and closes contours. <b>Ultra</b> aggressively recovers rough sketches and offers top candidates when unsure.", segHtml("drawing.shape_power", d.shape_power, shapePowerOpts))}
+        ${rowHtml("Recognition algorithm", "<b>Geometric</b> is the fastest (polygon approximation, corners, aspect, closure). <b>Vector invariant</b> normalises scale/rotation and compares curvature, radial signatures, symmetry and edge ratios. <b>Multi candidate</b> ranks multiple hypotheses, partial/composite matches, stroke history and alternatives.", segHtml("drawing.shape_algo", d.shape_algo, shapeAlgoOpts))}
         ${rowHtml("Pen pressure", "Use stylus pressure from a graphics tablet to make light touches thinner and firm presses bolder.", switchHtml("drawing.pen_pressure_enabled", d.pen_pressure_enabled))}
         ${rowHtml("Pen eraser tip", "Turn the stylus around while drawing to erase temporarily. Your previous tool returns when the pen lifts.", switchHtml("drawing.pen_eraser_tip", d.pen_eraser_tip))}
         ${rowHtml("Pen barrel button pans", "Hold the side button on the stylus and drag to pan the canvas, like the middle mouse button.", switchHtml("drawing.pen_barrel_pan", d.pen_barrel_pan))}
@@ -1523,7 +1540,7 @@
       <details class="adv-section" data-section="fine-tuning"${S.openSections.has("fine-tuning") ? " open" : ""}>
         <summary>${esc(t("Fine-tuning", "Fine-tuning"))}</summary>
         <div class="card">
-          ${rowHtml("Hold time for auto-align", "How long to hold still before a drawn shape is recognized. Move the pointer to cancel recognition.", rangeHtml("drawing.auto_shape_hold_ms", { min: 1000, max: 8000, step: 500, suffix: " ms", width: 200, disabled: !d.auto_shape_enabled }))}
+          ${rowHtml("Hold time for auto-align", "How long to hold still at the end of a stroke before it is recognised (600 ms feels like Apple Notes; start moving again to keep drawing freehand).", rangeHtml("drawing.auto_shape_hold_ms", { min: 250, max: 2000, step: 50, suffix: " ms", width: 200, disabled: !d.auto_shape_enabled }))}
           ${rowHtml("Pressure curve", "Shapes how pressure maps to width. Below 1.0 is softer (thin lines with light pressure), above 1.0 is firmer.", `<div class="row-control" style="gap:12px">${rangeHtml("drawing.pen_pressure_curve", { min: 0.3, max: 3, step: 0.05, dec: 2, width: 200, disabled: !d.pen_pressure_enabled })}${pressureCurveSvg(d.pen_pressure_curve)}</div>`)}
         </div>
       </details>
@@ -3333,8 +3350,80 @@ Options: #RGB/#RRGGBB colour, w=width, fill, r=corner radius</pre>
     right_triangle: "Right triangle", diamond: "Diamond", parallelogram: "Parallelogram",
     trapezoid: "Trapezoid", pentagon: "Pentagon", hexagon: "Hexagon", octagon: "Octagon",
     star: "Star", heart: "Heart", cross: "Cross",
+    segment: "Segment", ray: "Ray", isosceles_trapezoid: "Isosceles trapezoid",
+    right_trapezoid: "Right trapezoid", irregular_pentagon: "Irregular pentagon",
+    heptagon: "Heptagon", nonagon: "Nonagon", decagon: "Decagon", dodecagon: "Dodecagon",
+    kite: "Kite", star4: "4-point star", star6: "6-point star", star8: "8-point star",
+    curved_arrow: "Curved arrow", block_arrow: "Block arrow", chevron: "Chevron",
+    flag: "Flag", crescent: "Crescent", drop: "Drop", cloud: "Cloud", spiral: "Spiral",
+    cross_x: "X cross", lightning: "Lightning bolt", ring: "Ring",
+    square_bracket: "Square bracket", curly_bracket: "Curly bracket",
+    reuleaux_triangle: "Reuleaux triangle", reuleaux_polygon: "Reuleaux polygon",
+    lemniscate: "Lemniscate", cardioid: "Cardioid", superellipse: "Superellipse",
+    arbelos: "Arbelos", pentagram: "Pentagram", hexagram: "Hexagram",
+    truncated_triangle: "Truncated triangle", cube: "Cube", cylinder: "Cylinder",
+    cone: "Cone", pyramid: "Pyramid", torus: "Torus", sine_segment: "Sine segment",
+    lissajous: "Lissajous figure",
+    capsule: "Capsule", semicircle: "Semicircle", quarter_circle: "Quarter circle",
+    lens: "Lens", arch: "Arch", hendecagon: "Hendecagon", l_shape: "L-shape",
+    t_shape: "T-shape", u_shape: "U-shape", h_shape: "H-shape", house: "House",
+    shield: "Shield", bowtie: "Bowtie", ticket: "Ticket",
+    chamfered_rectangle: "Chamfered rectangle", star3: "3-point star",
+    star7: "7-point star", star9: "9-point star", star10: "10-point star",
+    star12: "12-point star", arrow_bent: "Bent arrow", arrow_uturn: "U-turn arrow",
+    arrow_double_block: "Double block arrow", pennant: "Pennant",
+    cursor_pointer: "Pointer cursor", diamond_gem: "Gem / crystal", crown: "Crown",
+    bell: "Bell", leaf: "Leaf", bone: "Bone", mushroom: "Mushroom", flower: "Flower",
+    gear: "Gear", key: "Key", lock: "Padlock", speech_bubble: "Speech bubble",
+    bookmark: "Bookmark", astroid: "Astroid", deltoid: "Deltoid",
+    spiral_square: "Square spiral", parabola: "Parabola", square_wave: "Square wave",
+    trefoil: "Trefoil knot", peanut: "Peanut", kidney: "Bean / kidney",
+    triangular_prism: "Triangular prism", sphere_wireframe: "Sphere wireframe",
+    frustum: "Frustum", octahedron: "Octahedron", cuboid: "Cuboid",
   };
-  function shapeLabel(id) { return t(SHAPE_LABELS[id] || id, SHAPE_LABELS[id] || id); }
+  const SHAPE_LABELS_RU = {
+    line: "Линия", arrow: "Стрелка", double_arrow: "Двойная стрелка", rectangle: "Прямоугольник",
+    rounded_rectangle: "Скруглённый прямоугольник", circle: "Круг", ellipse: "Эллипс",
+    triangle: "Треугольник", polygon: "Многоугольник", freeform: "Произвольная фигура",
+    right_triangle: "Прямоугольный треугольник", diamond: "Ромб", parallelogram: "Параллелограмм",
+    trapezoid: "Трапеция", pentagon: "Пятиугольник", hexagon: "Шестиугольник",
+    octagon: "Восьмиугольник", star: "Звезда", heart: "Сердце", cross: "Крест",
+    segment: "Отрезок", ray: "Луч", isosceles_trapezoid: "Равнобедренная трапеция",
+    right_trapezoid: "Прямоугольная трапеция", irregular_pentagon: "Неправильный пятиугольник",
+    heptagon: "Семиугольник", nonagon: "Девятиугольник", decagon: "Десятиугольник",
+    dodecagon: "Двенадцатиугольник", kite: "Дельтоид", star4: "4-конечная звезда",
+    star6: "6-конечная звезда", star8: "8-конечная звезда", curved_arrow: "Изогнутая стрелка",
+    block_arrow: "Блочная стрелка", chevron: "Шеврон", flag: "Флаг", crescent: "Полумесяц",
+    drop: "Капля", cloud: "Облако", spiral: "Спираль", cross_x: "Косой крест (X)",
+    lightning: "Молния", ring: "Кольцо", square_bracket: "Квадратная скобка",
+    curly_bracket: "Фигурная скобка", reuleaux_triangle: "Треугольник Рёло",
+    reuleaux_polygon: "Многоугольник Рёло", lemniscate: "Лемниската", cardioid: "Кардиоида",
+    superellipse: "Суперэллипс", arbelos: "Арбелос", pentagram: "Пентаграмма",
+    hexagram: "Гексаграмма", truncated_triangle: "Усечённый треугольник", cube: "Куб",
+    cylinder: "Цилиндр", cone: "Конус", pyramid: "Пирамида", torus: "Тор",
+    sine_segment: "Синусоида", lissajous: "Фигура Лиссажу",
+    capsule: "Капсула", semicircle: "Полукруг", quarter_circle: "Четверть круга",
+    lens: "Линза", arch: "Арка", hendecagon: "Одиннадцатиугольник", l_shape: "Г-образная фигура",
+    t_shape: "Т-образная фигура", u_shape: "П-образная фигура", h_shape: "Н-образная фигура",
+    house: "Домик", shield: "Щит", bowtie: "Бабочка", ticket: "Билет",
+    chamfered_rectangle: "Прямоугольник со срезанными углами", star3: "3-конечная звезда",
+    star7: "7-конечная звезда", star9: "9-конечная звезда", star10: "10-конечная звезда",
+    star12: "12-конечная звезда", arrow_bent: "Стрелка с изгибом",
+    arrow_uturn: "Разворотная стрелка", arrow_double_block: "Двусторонняя блочная стрелка",
+    pennant: "Треугольный флажок", cursor_pointer: "Курсор-указатель",
+    diamond_gem: "Кристалл", crown: "Корона", bell: "Колокольчик", leaf: "Лист",
+    bone: "Кость", mushroom: "Гриб", flower: "Цветок", gear: "Шестерёнка", key: "Ключ",
+    lock: "Замок", speech_bubble: "Облачко сообщения", bookmark: "Закладка",
+    astroid: "Астроида", deltoid: "Дельтоид", spiral_square: "Квадратная спираль",
+    parabola: "Парабола", square_wave: "Прямоугольная волна", trefoil: "Трилистник",
+    peanut: "Арахис", kidney: "Боб", triangular_prism: "Треугольная призма",
+    sphere_wireframe: "Каркас сферы", frustum: "Усечённый конус", octahedron: "Октаэдр",
+    cuboid: "Параллелепипед",
+  };
+  function shapeLabel(id) {
+    if (S.lang === "ru" && SHAPE_LABELS_RU[id]) return SHAPE_LABELS_RU[id];
+    return t(SHAPE_LABELS[id] || id, SHAPE_LABELS[id] || id);
+  }
   function openShapesModal() {
     const ids = Object.keys(SHAPE_LABELS);
     openModal(`<div class="modal wide" role="dialog" aria-modal="true">

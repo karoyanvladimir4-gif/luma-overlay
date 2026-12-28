@@ -250,6 +250,12 @@ impl History {
         self.undo_stack.clear();
         self.redo_stack.clear();
     }
+
+    /// Drop only the redo branch (used when an ambiguity choice mutates the
+    /// latest committed object in place).
+    pub fn clear_redo(&mut self) {
+        self.redo_stack.clear();
+    }
 }
 
 #[cfg(test)]

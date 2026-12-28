@@ -92,6 +92,100 @@ pub enum ShapeKind {
     Star,
     Heart,
     Cross,
+    // Extended smart-shape catalogue (see `shape_bases/`).
+    Segment,
+    Ray,
+    IsoscelesTrapezoid,
+    RightTrapezoid,
+    IrregularPentagon,
+    Heptagon,
+    Nonagon,
+    Decagon,
+    Dodecagon,
+    Kite,
+    Star4,
+    Star6,
+    Star8,
+    CurvedArrow,
+    BlockArrow,
+    Chevron,
+    Flag,
+    Crescent,
+    Drop,
+    Cloud,
+    Spiral,
+    CrossX,
+    Lightning,
+    Ring,
+    SquareBracket,
+    CurlyBracket,
+    ReuleauxTriangle,
+    ReuleauxPolygon,
+    Lemniscate,
+    Cardioid,
+    Superellipse,
+    Arbelos,
+    Pentagram,
+    Hexagram,
+    TruncatedTriangle,
+    Cube,
+    Cylinder,
+    Cone,
+    Pyramid,
+    Torus,
+    SineSegment,
+    Lissajous,
+    // Expansion pack: 50 additional catalogue shapes.
+    Capsule,
+    Semicircle,
+    QuarterCircle,
+    Lens,
+    Arch,
+    Hendecagon,
+    LShape,
+    TShape,
+    UShape,
+    HShape,
+    House,
+    Shield,
+    Bowtie,
+    Ticket,
+    ChamferedRectangle,
+    Star3,
+    Star7,
+    Star9,
+    Star10,
+    Star12,
+    ArrowBent,
+    ArrowUturn,
+    ArrowDoubleBlock,
+    Pennant,
+    CursorPointer,
+    DiamondGem,
+    Crown,
+    Bell,
+    Leaf,
+    Bone,
+    Mushroom,
+    Flower,
+    Gear,
+    Key,
+    Lock,
+    SpeechBubble,
+    Bookmark,
+    Astroid,
+    Deltoid,
+    SpiralSquare,
+    Parabola,
+    SquareWave,
+    Trefoil,
+    Peanut,
+    Kidney,
+    TriangularPrism,
+    SphereWireframe,
+    Frustum,
+    Octahedron,
+    Cuboid,
 }
 
 impl ShapeKind {
@@ -117,6 +211,98 @@ impl ShapeKind {
             ShapeKind::Star => "Star",
             ShapeKind::Heart => "Heart",
             ShapeKind::Cross => "Cross",
+            ShapeKind::Segment => "Segment",
+            ShapeKind::Ray => "Ray",
+            ShapeKind::IsoscelesTrapezoid => "Isosceles trapezoid",
+            ShapeKind::RightTrapezoid => "Right trapezoid",
+            ShapeKind::IrregularPentagon => "Irregular pentagon",
+            ShapeKind::Heptagon => "Heptagon",
+            ShapeKind::Nonagon => "Nonagon",
+            ShapeKind::Decagon => "Decagon",
+            ShapeKind::Dodecagon => "Dodecagon",
+            ShapeKind::Kite => "Kite",
+            ShapeKind::Star4 => "4-point star",
+            ShapeKind::Star6 => "6-point star",
+            ShapeKind::Star8 => "8-point star",
+            ShapeKind::CurvedArrow => "Curved arrow",
+            ShapeKind::BlockArrow => "Block arrow",
+            ShapeKind::Chevron => "Chevron",
+            ShapeKind::Flag => "Flag",
+            ShapeKind::Crescent => "Crescent",
+            ShapeKind::Drop => "Drop",
+            ShapeKind::Cloud => "Cloud",
+            ShapeKind::Spiral => "Spiral",
+            ShapeKind::CrossX => "X cross",
+            ShapeKind::Lightning => "Lightning bolt",
+            ShapeKind::Ring => "Ring",
+            ShapeKind::SquareBracket => "Square bracket",
+            ShapeKind::CurlyBracket => "Curly bracket",
+            ShapeKind::ReuleauxTriangle => "Reuleaux triangle",
+            ShapeKind::ReuleauxPolygon => "Reuleaux polygon",
+            ShapeKind::Lemniscate => "Lemniscate",
+            ShapeKind::Cardioid => "Cardioid",
+            ShapeKind::Superellipse => "Superellipse",
+            ShapeKind::Arbelos => "Arbelos",
+            ShapeKind::Pentagram => "Pentagram",
+            ShapeKind::Hexagram => "Hexagram",
+            ShapeKind::TruncatedTriangle => "Truncated triangle",
+            ShapeKind::Cube => "Cube",
+            ShapeKind::Cylinder => "Cylinder",
+            ShapeKind::Cone => "Cone",
+            ShapeKind::Pyramid => "Pyramid",
+            ShapeKind::Torus => "Torus",
+            ShapeKind::SineSegment => "Sine segment",
+            ShapeKind::Lissajous => "Lissajous figure",
+            ShapeKind::Capsule => "Capsule",
+            ShapeKind::Semicircle => "Semicircle",
+            ShapeKind::QuarterCircle => "Quarter circle",
+            ShapeKind::Lens => "Lens",
+            ShapeKind::Arch => "Arch",
+            ShapeKind::Hendecagon => "Hendecagon",
+            ShapeKind::LShape => "L-shape",
+            ShapeKind::TShape => "T-shape",
+            ShapeKind::UShape => "U-shape",
+            ShapeKind::HShape => "H-shape",
+            ShapeKind::House => "House",
+            ShapeKind::Shield => "Shield",
+            ShapeKind::Bowtie => "Bowtie",
+            ShapeKind::Ticket => "Ticket",
+            ShapeKind::ChamferedRectangle => "Chamfered rectangle",
+            ShapeKind::Star3 => "3-point star",
+            ShapeKind::Star7 => "7-point star",
+            ShapeKind::Star9 => "9-point star",
+            ShapeKind::Star10 => "10-point star",
+            ShapeKind::Star12 => "12-point star",
+            ShapeKind::ArrowBent => "Bent arrow",
+            ShapeKind::ArrowUturn => "U-turn arrow",
+            ShapeKind::ArrowDoubleBlock => "Double block arrow",
+            ShapeKind::Pennant => "Pennant",
+            ShapeKind::CursorPointer => "Pointer cursor",
+            ShapeKind::DiamondGem => "Gem / crystal",
+            ShapeKind::Crown => "Crown",
+            ShapeKind::Bell => "Bell",
+            ShapeKind::Leaf => "Leaf",
+            ShapeKind::Bone => "Bone",
+            ShapeKind::Mushroom => "Mushroom",
+            ShapeKind::Flower => "Flower",
+            ShapeKind::Gear => "Gear",
+            ShapeKind::Key => "Key",
+            ShapeKind::Lock => "Padlock",
+            ShapeKind::SpeechBubble => "Speech bubble",
+            ShapeKind::Bookmark => "Bookmark",
+            ShapeKind::Astroid => "Astroid",
+            ShapeKind::Deltoid => "Deltoid",
+            ShapeKind::SpiralSquare => "Square spiral",
+            ShapeKind::Parabola => "Parabola",
+            ShapeKind::SquareWave => "Square wave",
+            ShapeKind::Trefoil => "Trefoil knot",
+            ShapeKind::Peanut => "Peanut",
+            ShapeKind::Kidney => "Bean / kidney",
+            ShapeKind::TriangularPrism => "Triangular prism",
+            ShapeKind::SphereWireframe => "Sphere wireframe",
+            ShapeKind::Frustum => "Frustum",
+            ShapeKind::Octahedron => "Octahedron",
+            ShapeKind::Cuboid => "Cuboid",
         }
     }
 
@@ -127,8 +313,150 @@ impl ShapeKind {
         )
     }
 
+    /// Shapes whose outline is naturally an open polyline (no closing edge,
+    /// no fill).
+    pub fn is_open_stroke(self) -> bool {
+        matches!(
+            self,
+            ShapeKind::Line
+                | ShapeKind::Arrow
+                | ShapeKind::DoubleArrow
+                | ShapeKind::Segment
+                | ShapeKind::Ray
+                | ShapeKind::CurvedArrow
+                | ShapeKind::Chevron
+                | ShapeKind::Flag
+                | ShapeKind::Spiral
+                | ShapeKind::SquareBracket
+                | ShapeKind::CurlyBracket
+                | ShapeKind::Cube
+                | ShapeKind::Pyramid
+                | ShapeKind::SineSegment
+                | ShapeKind::ArrowBent
+                | ShapeKind::ArrowUturn
+                | ShapeKind::Pennant
+                | ShapeKind::SpiralSquare
+                | ShapeKind::Parabola
+                | ShapeKind::SquareWave
+                | ShapeKind::TriangularPrism
+                | ShapeKind::Octahedron
+                | ShapeKind::Cuboid
+        )
+    }
+
     pub fn is_closed(self) -> bool {
-        !self.is_line_like()
+        !self.is_open_stroke()
+    }
+
+    /// Catalogue id for extended/gallery shapes whose `ShapeKind` maps to a
+    /// single entry in `shape_bases/*.json` (used to build ready-made gallery
+    /// geometry from the same canonical outline the recognizer matches).
+    pub fn catalog_id(self) -> Option<&'static str> {
+        Some(match self {
+            ShapeKind::Segment => "segment",
+            ShapeKind::Ray => "ray",
+            ShapeKind::RightTriangle => "right_triangle",
+            ShapeKind::Diamond => "rhombus",
+            ShapeKind::Parallelogram => "parallelogram",
+            ShapeKind::Trapezoid => "trapezoid",
+            ShapeKind::Pentagon => "regular_pentagon",
+            ShapeKind::Hexagon => "hexagon",
+            ShapeKind::Octagon => "octagon",
+            ShapeKind::Star => "star5",
+            ShapeKind::Heart => "heart",
+            ShapeKind::Cross => "cross_plus",
+            ShapeKind::IsoscelesTrapezoid => "isosceles_trapezoid",
+            ShapeKind::RightTrapezoid => "right_trapezoid",
+            ShapeKind::IrregularPentagon => "irregular_pentagon",
+            ShapeKind::Heptagon => "heptagon",
+            ShapeKind::Nonagon => "nonagon",
+            ShapeKind::Decagon => "decagon",
+            ShapeKind::Dodecagon => "dodecagon",
+            ShapeKind::Kite => "kite",
+            ShapeKind::Star4 => "star4",
+            ShapeKind::Star6 => "star6",
+            ShapeKind::Star8 => "star8",
+            ShapeKind::CurvedArrow => "arrow_curved",
+            ShapeKind::BlockArrow => "arrow_block",
+            ShapeKind::Chevron => "chevron",
+            ShapeKind::Flag => "flag",
+            ShapeKind::Crescent => "crescent",
+            ShapeKind::Drop => "drop",
+            ShapeKind::Cloud => "cloud",
+            ShapeKind::Spiral => "spiral",
+            ShapeKind::CrossX => "cross_x",
+            ShapeKind::Lightning => "lightning",
+            ShapeKind::Ring => "ring",
+            ShapeKind::SquareBracket => "bracket_square",
+            ShapeKind::CurlyBracket => "bracket_curly",
+            ShapeKind::ReuleauxTriangle => "reuleaux_triangle",
+            ShapeKind::ReuleauxPolygon => "reuleaux_polygon",
+            ShapeKind::Lemniscate => "lemniscate",
+            ShapeKind::Cardioid => "cardioid",
+            ShapeKind::Superellipse => "superellipse",
+            ShapeKind::Arbelos => "arbelos",
+            ShapeKind::Pentagram => "pentagram",
+            ShapeKind::Hexagram => "hexagram",
+            ShapeKind::TruncatedTriangle => "truncated_triangle",
+            ShapeKind::Cube => "cube",
+            ShapeKind::Cylinder => "cylinder",
+            ShapeKind::Cone => "cone",
+            ShapeKind::Pyramid => "pyramid",
+            ShapeKind::Torus => "torus",
+            ShapeKind::SineSegment => "sine_segment",
+            ShapeKind::Lissajous => "lissajous",
+            ShapeKind::Capsule => "capsule",
+            ShapeKind::Semicircle => "semicircle",
+            ShapeKind::QuarterCircle => "quarter_circle",
+            ShapeKind::Lens => "lens",
+            ShapeKind::Arch => "arch",
+            ShapeKind::Hendecagon => "hendecagon",
+            ShapeKind::LShape => "l_shape",
+            ShapeKind::TShape => "t_shape",
+            ShapeKind::UShape => "u_shape",
+            ShapeKind::HShape => "h_shape",
+            ShapeKind::House => "house",
+            ShapeKind::Shield => "shield",
+            ShapeKind::Bowtie => "bowtie",
+            ShapeKind::Ticket => "ticket",
+            ShapeKind::ChamferedRectangle => "chamfered_rectangle",
+            ShapeKind::Star3 => "star3",
+            ShapeKind::Star7 => "star7",
+            ShapeKind::Star9 => "star9",
+            ShapeKind::Star10 => "star10",
+            ShapeKind::Star12 => "star12",
+            ShapeKind::ArrowBent => "arrow_bent",
+            ShapeKind::ArrowUturn => "arrow_uturn",
+            ShapeKind::ArrowDoubleBlock => "arrow_double_block",
+            ShapeKind::Pennant => "pennant",
+            ShapeKind::CursorPointer => "cursor_pointer",
+            ShapeKind::DiamondGem => "diamond_gem",
+            ShapeKind::Crown => "crown",
+            ShapeKind::Bell => "bell",
+            ShapeKind::Leaf => "leaf",
+            ShapeKind::Bone => "bone",
+            ShapeKind::Mushroom => "mushroom",
+            ShapeKind::Flower => "flower",
+            ShapeKind::Gear => "gear",
+            ShapeKind::Key => "key",
+            ShapeKind::Lock => "lock",
+            ShapeKind::SpeechBubble => "speech_bubble",
+            ShapeKind::Bookmark => "bookmark",
+            ShapeKind::Astroid => "astroid",
+            ShapeKind::Deltoid => "deltoid",
+            ShapeKind::SpiralSquare => "spiral_square",
+            ShapeKind::Parabola => "parabola",
+            ShapeKind::SquareWave => "square_wave",
+            ShapeKind::Trefoil => "trefoil",
+            ShapeKind::Peanut => "peanut",
+            ShapeKind::Kidney => "kidney",
+            ShapeKind::TriangularPrism => "triangular_prism",
+            ShapeKind::SphereWireframe => "sphere_wireframe",
+            ShapeKind::Frustum => "frustum",
+            ShapeKind::Octahedron => "octahedron",
+            ShapeKind::Cuboid => "cuboid",
+            _ => return None,
+        })
     }
 }
 
@@ -647,10 +975,14 @@ impl ShapeData {
                 if pts.len() < 2 {
                     return false;
                 }
-                if filled && pts.len() >= 3 && point_in_polygon(p, pts) {
-                    return true;
+                if self.kind.is_closed() {
+                    if filled && pts.len() >= 3 && point_in_polygon(p, pts) {
+                        return true;
+                    }
+                    distance_point_polyline_closed(p, pts) <= half
+                } else {
+                    super::geometry::distance_point_polyline_open(p, pts) <= half
                 }
-                distance_point_polyline_closed(p, pts) <= half
             }
             // A `Line` geometry on a non-line kind is not drawn by the renderer.
             (_, ShapeGeometry::Line { .. }) => false,

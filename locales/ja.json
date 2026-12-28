@@ -883,5 +883,16 @@
   "Balances animation smoothness against CPU, GPU and battery use while the overlay is active. Changes apply immediately.": "オーバーレイの有効中、アニメーションの滑らかさと CPU・GPU・バッテリー消費のバランスを取ります。変更はすぐに反映されます。",
   "Energy saver": "省電力",
   "Balanced": "バランス",
-  "Maximum performance": "最大パフォーマンス"
+  "Maximum performance": "最大パフォーマンス",
+  "Shape recognition base": "図形認識ベース",
+  "Correction power": "補正の強さ",
+  "Recognition algorithm": "認識アルゴリズム",
+  "User / Geometric": "ユーザー / 幾何",
+  "Engineering / Invariant": "エンジニア / 不変",
+  "Power light": "軽度",
+  "Power medium": "標準",
+  "Power ultra": "最大",
+  "Algorithm geometric": "幾何",
+  "Algorithm vector invariant": "ベクトル不変",
+  "Algorithm multi candidate": "複数候補"
 }

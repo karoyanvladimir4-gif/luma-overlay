@@ -883,5 +883,16 @@
   "Balances animation smoothness against CPU, GPU and battery use while the overlay is active. Changes apply immediately.": "Հավասարակշռում է անիմացիայի հարթությունը և պրոցեսորի, վիդեոքարտի ու մարտկոցի սպառումը, քանի դեռ օվերլեյը ակտիվ է։ Փոփոխությունները կիրառվում են անմիջապես։",
   "Energy saver": "Էներգախնայողություն",
   "Balanced": "Հավասարակշռված",
-  "Maximum performance": "Առավելագույն արտադրողականություն"
+  "Maximum performance": "Առավելագույն արտադրողականություն",
+  "Shape recognition base": "Ձևի ճանաչման բազա",
+  "Correction power": "Ուղղման ուժ",
+  "Recognition algorithm": "Ճանաչման ալգորիթմ",
+  "User / Geometric": "Օգտատիրոջ / Երկրաչափական",
+  "Engineering / Invariant": "Ինժեներական / Ինվարիանտ",
+  "Power light": "Թույլ",
+  "Power medium": "Միջին",
+  "Power ultra": "Ուլտրա",
+  "Algorithm geometric": "Երկրաչափական",
+  "Algorithm vector invariant": "Վեկտոր-ինվարիանտ",
+  "Algorithm multi candidate": "Բազմաթեկնածու"
 }

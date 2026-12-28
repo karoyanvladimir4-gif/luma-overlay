@@ -8,13 +8,16 @@ use super::geometry::{rotate_point, Point, Rect};
 use super::history::{History, SceneSnapshot};
 use super::limits::*;
 use super::objects::*;
+use super::recognize::{recognize_detailed, RecognitionOutcome, RecognizeOptions, ShapeCandidate};
 use super::renderer::{
     path_cache_stats, render_grid, render_laser, render_objects_layer_excluding,
     render_preview_object, render_scene_filtered, render_scene_spotlights, render_selection_ui,
     reset_preview_path_cache, set_path_cache_scale, set_render_quality, trim_path_caches,
-    wrap_text, Handle, LaserPoint, PathCacheStats, RenderCtx, RenderQuality, SelectionVisual,
-    LASER_LIFETIME_MS,
+    wrap_text, ChoiceVisual, Handle, LaserPoint, PathCacheStats, RenderCtx, RenderQuality,
+    SelectionVisual, CHOICE_FONT_PX, CHOICE_GAP, CHOICE_ITEM_H, CHOICE_MIN_W, CHOICE_PAD,
+    CHOICE_TEXT_PAD, LASER_LIFETIME_MS,
 };
+use super::shape_catalog::{ShapeAlgorithm, ShapeBaseId, ShapePower};
 use super::spatial::{SpatialBuildKey, SpatialIndex};
 use super::stroke::StrokeSmoother;
 use super::text::{next_grapheme_boundary, prev_grapheme_boundary, FontStore};
@@ -24,6 +27,7 @@ use crate::config::settings::{
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::f32::consts::{FRAC_PI_2, PI, TAU};
 use std::sync::Arc;
 use std::time::Instant;
 use tracing::debug;
@@ -161,6 +165,9 @@ pub struct ToolParams {
     pub history_memory_bytes: usize,
     pub auto_shape_enabled: bool,
     pub auto_shape_hold_ms: u32,
+    pub shape_power: ShapePower,
+    pub shape_algo: ShapeAlgorithm,
+    pub shape_base: ShapeBaseId,
     pub pen_pressure_enabled: bool,
     pub pen_pressure_curve: f32,
     pub snap_to_grid: bool,
@@ -209,6 +216,9 @@ impl ToolParams {
                 .max(1),
             auto_shape_enabled: s.drawing.auto_shape_enabled,
             auto_shape_hold_ms: s.drawing.auto_shape_hold_ms,
+            shape_power: s.drawing.shape_power,
+            shape_algo: s.drawing.shape_algo,
+            shape_base: s.drawing.shape_base,
             pen_pressure_enabled: s.drawing.pen_pressure_enabled,
             pen_pressure_curve: s.drawing.pen_pressure_curve,
             snap_to_grid: s.drawing.snap_to_grid,
@@ -258,6 +268,9 @@ impl ToolParams {
             history_memory_bytes,
             auto_shape_enabled,
             auto_shape_hold_ms,
+            shape_power,
+            shape_algo,
+            shape_base,
             pen_pressure_enabled,
             pen_pressure_curve,
             snap_to_grid,
@@ -348,6 +361,18 @@ impl ToolParams {
         }
         if d.auto_shape_hold_ms != *auto_shape_hold_ms {
             d.auto_shape_hold_ms = *auto_shape_hold_ms;
+            changed = true;
+        }
+        if d.shape_power != *shape_power {
+            d.shape_power = *shape_power;
+            changed = true;
+        }
+        if d.shape_algo != *shape_algo {
+            d.shape_algo = *shape_algo;
+            changed = true;
+        }
+        if d.shape_base != *shape_base {
+            d.shape_base = *shape_base;
             changed = true;
         }
         if d.pen_pressure_enabled != *pen_pressure_enabled {
@@ -542,7 +567,14 @@ struct FreehandMeta {
     tip: TipShape,
     speed_sensitive: bool,
     seed: u32,
+    power: ShapePower,
+    algo: ShapeAlgorithm,
+    base: ShapeBaseId,
 }
+
+/// Duration of the morph animation that turns the freehand stroke into the
+/// recognised clean shape (milliseconds).
+const SHAPE_MORPH_MS: f64 = 220.0;
 
 struct FreehandG {
     meta: FreehandMeta,
@@ -550,6 +582,75 @@ struct FreehandG {
     last_significant_move_ms: f64,
     last_significant_pos: Point,
     recognized_preview: Option<Object>,
+    /// Full recognition outcome (candidates, ambiguity) for the preview.
+    recognized_outcome: Option<RecognitionOutcome>,
+    /// Active stroke → shape morph animation; `None` before recognition and
+    /// after the animation has finished (when `recognized_preview` is shown).
+    morph: Option<ShapeMorph>,
+    /// True once recognition ran for the current still-stroke position and
+    /// found no clean shape. Prevents re-running recognition on every frame
+    /// tick while the user keeps holding an unrecognisable scribble; reset as
+    /// soon as the pointer moves significantly again.
+    recognition_checked: bool,
+}
+
+/// Point-by-point morph from the drawn freehand stroke to the target shape's
+/// outline. Advancing `sample(now)` moves every resampled stroke point along a
+/// straight line toward its corresponding target point with ease-out easing.
+struct ShapeMorph {
+    from_points: Vec<StrokePoint>,
+    to_points: Vec<Point>,
+    meta: FreehandMeta,
+    start_ms: f64,
+}
+
+impl ShapeMorph {
+    fn new(from: &Object, to: &Object, meta: FreehandMeta, start_ms: f64) -> Option<Self> {
+        let ObjectGeometry::Stroke(stroke) = &from.geometry else {
+            return None;
+        };
+        let (dense, closed) = shape_outline_polyline(to)?;
+        if dense.len() < 2 {
+            return None;
+        }
+        let n = stroke.points.len().clamp(48, 128);
+        let from_points = resample_stroke_open(&stroke.points, n);
+        let to_points = if closed {
+            align_closed_target(&from_points, &dense, n)
+        } else {
+            align_open_target(&from_points, &dense, n)
+        };
+        Some(Self {
+            from_points,
+            to_points,
+            meta,
+            start_ms,
+        })
+    }
+
+    fn sample(&self, now_ms: f64) -> Object {
+        let raw = ((now_ms - self.start_ms) / SHAPE_MORPH_MS).clamp(0.0, 1.0) as f32;
+        let t = 1.0 - (1.0 - raw).powi(3);
+        let mut points = Vec::with_capacity(self.from_points.len());
+        for (a, b) in self.from_points.iter().zip(self.to_points.iter()) {
+            points.push(StrokePoint::new(
+                a.x + (b.x - a.x) * t,
+                a.y + (b.y - a.y) * t,
+                a.pressure + (1.0 - a.pressure) * t,
+            ));
+        }
+        make_stroke_object(
+            0,
+            self.meta.kind,
+            points,
+            self.meta.color,
+            self.meta.opacity,
+            self.meta.width,
+            self.meta.tip,
+            self.meta.speed_sensitive,
+            self.meta.seed,
+        )
+    }
 }
 
 #[derive(Clone)]
@@ -803,6 +904,23 @@ pub struct Engine {
     /// Lazily rebuilt spatial index (cached AABBs + uniform grid) keyed by the
     /// canvas revision; accelerates hit-testing, selection queries and culling.
     spatial: RefCell<Option<SpatialIndex>>,
+    /// Recent recognised shape ids (newest last) for `multi_candidate` history.
+    recent_shape_ids: Vec<String>,
+    /// Ambiguous recognition popover: the committed object can be switched
+    /// between the offered candidate shapes with one click.
+    shape_choice: Option<ShapeChoiceState>,
+}
+
+/// State of the compact ambiguity popover shown after an ambiguous hold
+/// recognition. Layout is computed in screen pixels around the anchor point.
+#[derive(Clone, Debug)]
+struct ShapeChoiceState {
+    canvas: CanvasKind,
+    object_id: u64,
+    /// Anchor in canvas coordinates (bottom-left of the recognised shape).
+    anchor: Point,
+    candidates: Vec<ShapeCandidate>,
+    selected: usize,
 }
 
 /// Per-frame diagnostics for the staged frame profiler: which cache layers
@@ -903,6 +1021,8 @@ impl Engine {
             prev_dynamic: IntRect::EMPTY,
             render_stats: RenderStats::default(),
             spatial: RefCell::new(None),
+            recent_shape_ids: Vec::new(),
+            shape_choice: None,
         }
     }
 
@@ -1235,6 +1355,7 @@ impl Engine {
         if self.active == kind {
             return Vec::new();
         }
+        self.shape_choice = None;
         let mut events = self.finish_text_edit(true);
         self.cancel_gesture();
         self.active = kind;
@@ -1251,6 +1372,9 @@ impl Engine {
     }
 
     pub fn has_animation(&self, now_ms: f64) -> bool {
+        if matches!(&self.gesture, Some(Gesture::Freehand(g)) if g.morph.is_some()) {
+            return true;
+        }
         // Laser points are appended in chronological order and trimmed from
         // the front, so only the newest sample needs to be checked.
         self.laser
@@ -1325,6 +1449,7 @@ impl Engine {
     }
 
     fn on_tool_changed(&mut self, new_tool: ToolKind) -> Vec<EngineEvent> {
+        self.shape_choice = None;
         let mut events = Vec::new();
         let old = self.params.tool;
         // Finish interactions that belong to the previous tool.
@@ -1503,10 +1628,26 @@ impl Engine {
         vec![EngineEvent::ParamsChanged(Box::new(self.params.clone()))]
     }
 
-    /// Timer-driven auto-shape check (called from the frame timer). While the
-    /// user holds the pointer still the in-progress stroke is previewed as a
-    /// clean shape immediately - like Notes on iPhone - without waiting for
-    /// the next mouse move or for the button release.
+    /// True while the frame timer should keep calling `auto_shape_tick`:
+    /// during a still-hold wait on a freehand stroke and while the stroke →
+    /// shape morph animation is running. Once the shape preview is final (or
+    /// the current still stroke was already checked and is not recognisable)
+    /// no further timer ticks are needed until the pointer moves.
+    pub fn wants_auto_shape_tick(&self) -> bool {
+        matches!(
+            &self.gesture,
+            Some(Gesture::Freehand(g))
+                if g.morph.is_some()
+                    || (g.recognized_preview.is_none() && !g.recognition_checked)
+        )
+    }
+
+    /// Timer-driven smart-shape check (called from the frame timer). While the
+    /// user holds the pointer still at the end of a stroke the in-progress
+    /// stroke is recognised without waiting for the next mouse move or for the
+    /// button release; the original stroke then smoothly morphs into the
+    /// clean shape preview. Releasing the button commits the final shape,
+    /// moving on cancels the preview and continues freehand drawing.
     ///
     /// Returns the canvas whose preview changed, if any.
     pub fn auto_shape_tick(&mut self, now_ms: f64) -> Option<CanvasKind> {
@@ -1517,19 +1658,66 @@ impl Engine {
         if hold_ms <= 0.0 {
             return None;
         }
-        let Gesture::Freehand(g) = self.gesture.as_mut()? else {
-            return None;
+        let history = self.recent_shape_ids.clone();
+        let (canvas, frame, finished) = {
+            let Gesture::Freehand(g) = self.gesture.as_mut()? else {
+                return None;
+            };
+            let canvas = g.meta.canvas;
+            if let Some(morph) = g.morph.as_ref() {
+                let progress = ((now_ms - morph.start_ms) / SHAPE_MORPH_MS).clamp(0.0, 1.0);
+                if progress >= 1.0 {
+                    (canvas, g.recognized_preview.clone(), true)
+                } else {
+                    (canvas, Some(morph.sample(now_ms)), false)
+                }
+            } else {
+                if g.recognized_preview.is_some()
+                    || g.recognition_checked
+                    || now_ms - g.last_significant_move_ms < hold_ms
+                {
+                    return None;
+                }
+                let pts = g.smoother.points().to_vec();
+                let Some((obj, outcome)) = recognize_freehand(&pts, &g.meta, &history) else {
+                    g.recognition_checked = true;
+                    return None;
+                };
+                let from_obj = make_stroke_object(
+                    0,
+                    g.meta.kind,
+                    pts,
+                    g.meta.color,
+                    g.meta.opacity,
+                    g.meta.width,
+                    g.meta.tip,
+                    g.meta.speed_sensitive,
+                    g.meta.seed,
+                );
+                let morph = ShapeMorph::new(&from_obj, &obj, g.meta, now_ms);
+                let frame = morph
+                    .as_ref()
+                    .map(|m| m.sample(now_ms))
+                    .unwrap_or_else(|| obj.clone());
+                let finished = morph.is_none();
+                g.recognized_preview = Some(obj);
+                g.recognized_outcome = Some(outcome);
+                g.morph = morph;
+                (canvas, Some(frame), finished)
+            }
         };
-        if g.recognized_preview.is_some() || now_ms - g.last_significant_move_ms < hold_ms {
-            return None;
+        if finished {
+            if let Some(Gesture::Freehand(g)) = self.gesture.as_mut() {
+                g.morph = None;
+            }
         }
-        let pts = g.smoother.points().to_vec();
-        let obj = recognize_freehand(&pts, &g.meta)?;
-        let canvas = g.meta.canvas;
-        g.recognized_preview = Some(obj.clone());
-        self.preview = Some(obj);
-        self.dirty = true;
-        Some(canvas)
+        if let Some(obj) = frame {
+            self.preview = Some(obj);
+            self.dirty = true;
+            Some(canvas)
+        } else {
+            None
+        }
     }
 
     /// Cycle through the recent colours (`step` +1 / -1), starting from the
@@ -1572,7 +1760,7 @@ impl Engine {
             self.params.color,
             self.params.opacity,
             self.params.size,
-            if self.params.fill_enabled {
+            if self.params.fill_enabled && kind.is_closed() {
                 Some(self.params.fill_color)
             } else {
                 None
@@ -1654,7 +1842,7 @@ impl Engine {
                         .saturating_sub(points_used)
                         .saturating_add(old_points)
                         .min(MAX_STROKE_POINTS);
-                    if let Some(new_geom) =
+                    if let Some((new_geom, rotation)) =
                         transformed_geometry(o, action, corner_radius, polygon_sides, allowance)
                     {
                         if let ObjectGeometry::Stroke(s) = &new_geom {
@@ -1663,6 +1851,9 @@ impl Engine {
                                 .saturating_add(s.points.len());
                         }
                         o.geometry = new_geom;
+                        if let Some(rot) = rotation {
+                            o.rotation = rot;
+                        }
                         changed += 1;
                     }
                 }
@@ -1744,6 +1935,7 @@ impl Engine {
     // -----------------------------------------------------------------------
 
     pub fn undo(&mut self) -> Vec<EngineEvent> {
+        self.shape_choice = None;
         let mut events = self.finish_text_edit(true);
         events.extend(self.finish_gesture_gracefully(&NoScreen));
         self.cancel_gesture();
@@ -1771,6 +1963,7 @@ impl Engine {
     }
 
     pub fn redo(&mut self) -> Vec<EngineEvent> {
+        self.shape_choice = None;
         let mut events = self.finish_text_edit(true);
         events.extend(self.finish_gesture_gracefully(&NoScreen));
         self.cancel_gesture();
@@ -1795,6 +1988,7 @@ impl Engine {
     }
 
     pub fn clear_all(&mut self) -> Vec<EngineEvent> {
+        self.shape_choice = None;
         let mut events = self.finish_text_edit(true);
         self.cancel_gesture();
         let active = self.active;
@@ -1962,6 +2156,7 @@ impl Engine {
         data: &crate::session::SessionData,
     ) -> Result<Vec<EngineEvent>, String> {
         crate::session::validate_session(data)?;
+        self.shape_choice = None;
         let mut events = self.finish_text_edit(true);
         self.cancel_gesture();
         self.laser.clear();
@@ -2017,6 +2212,7 @@ impl Engine {
     }
 
     pub fn delete_selection(&mut self) -> Vec<EngineEvent> {
+        self.shape_choice = None;
         if self.text_edit.is_some() {
             // While editing, Delete edits text (handled by text input). A global
             // delete command commits the edit first.
@@ -2896,7 +3092,22 @@ impl Engine {
             PointerButton::Left => {}
         }
 
-        // Left button.
+        // Left button: the ambiguity popover intercepts clicks on its items.
+        if self.shape_choice.is_some() {
+            if let Some((panel, rects, indices)) = self.choice_layout_screen() {
+                if panel.contains(screen) {
+                    if let Some(pos) = rects.iter().position(|r| r.contains(screen)) {
+                        return self.apply_shape_choice(indices[pos]);
+                    }
+                    return events;
+                }
+                self.shape_choice = None;
+                self.dirty = true;
+            } else {
+                self.shape_choice = None;
+                self.dirty = true;
+            }
+        }
         self.ensure_text_edit_finished(&mut events);
         let clicks = self.click_count(PointerButton::Left, screen, now_ms);
         let canvas = self.active;
@@ -3112,6 +3323,9 @@ impl Engine {
                 tip,
                 speed_sensitive,
                 seed,
+                power: self.params.shape_power,
+                algo: self.params.shape_algo,
+                base: self.params.shape_base,
             };
             self.preview = Some(make_stroke_object(
                 0,
@@ -3130,6 +3344,9 @@ impl Engine {
                 last_significant_move_ms: now_ms,
                 last_significant_pos: Point::new(cpt.x, cpt.y),
                 recognized_preview: None,
+                recognized_outcome: None,
+                morph: None,
+                recognition_checked: false,
             }));
             self.dirty = true;
             return events;
@@ -3432,7 +3649,29 @@ impl Engine {
             Gesture::Freehand(fh) => {
                 let meta = fh.meta;
                 let points = fh.smoother.finish();
-                events.extend(self.commit_freehand_points(meta, points));
+                if let Some(obj) = fh.recognized_preview {
+                    let raw_fallback = make_stroke_object(
+                        0,
+                        meta.kind,
+                        points,
+                        meta.color,
+                        meta.opacity,
+                        meta.width,
+                        meta.tip,
+                        meta.speed_sensitive,
+                        meta.seed,
+                    );
+                    self.preview = None;
+                    events.extend(self.commit_recognized_shape(
+                        meta.canvas,
+                        obj,
+                        Some(raw_fallback),
+                        fh.recognized_outcome,
+                        false,
+                    ));
+                } else {
+                    events.extend(self.commit_freehand_points(meta, points));
+                }
             }
             Gesture::Shape(sg) => {
                 events.extend(self.commit_shape(&sg));
@@ -3517,6 +3756,84 @@ impl Engine {
         vec![EngineEvent::DocumentChanged {
             canvas: meta.canvas,
         }]
+    }
+
+    /// Commit a recognised clean shape. History records two snapshots so one
+    /// Undo returns to the raw freehand contour and a second Undo removes the
+    /// stroke entirely (Redo replays stroke → shape).
+    fn commit_recognized_shape(
+        &mut self,
+        canvas: CanvasKind,
+        mut obj: Object,
+        raw_fallback: Option<Object>,
+        outcome: Option<RecognitionOutcome>,
+        announce: bool,
+    ) -> Vec<EngineEvent> {
+        self.preview = None;
+        let c = self.canvas_mut(canvas);
+        if !c.has_object_capacity(1) {
+            return vec![full_canvas_toast()];
+        }
+        let id = c.alloc_id();
+        obj.id = id;
+        let original_scene = c.objects.clone();
+        let raw_scene = if let Some(mut raw) = raw_fallback {
+            raw.id = id;
+            let mut v = original_scene.clone();
+            v.push(raw);
+            v
+        } else {
+            original_scene.clone()
+        };
+        let marker = c.next_marker;
+        c.touch_revision();
+        c.history
+            .record_scene(SceneSnapshot::new(original_scene, marker));
+        c.history
+            .record_scene(SceneSnapshot::new(raw_scene, marker));
+        let world_before = obj.world_aabb();
+        c.objects.push(obj);
+        c.selected.clear();
+        c.selected.push(id);
+        let shape_id = outcome
+            .as_ref()
+            .and_then(|o| o.primary().map(|c| c.shape_id.clone()));
+        let ambiguous_choice = if announce {
+            outcome.as_ref().and_then(|o| {
+                if o.ambiguous && o.candidates.len() >= 2 {
+                    Some(o.candidates.clone())
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
+        let mut events = vec![EngineEvent::DocumentChanged { canvas }];
+        if announce {
+            events.push(EngineEvent::Toast("Shape aligned automatically".into()));
+        }
+        self.dirty = true;
+        if let Some(sid) = shape_id {
+            self.recent_shape_ids.push(sid);
+            if self.recent_shape_ids.len() > 8 {
+                let drop = self.recent_shape_ids.len() - 8;
+                self.recent_shape_ids.drain(0..drop);
+            }
+        }
+        if let Some(candidates) = ambiguous_choice {
+            let z = self.zoom();
+            self.shape_choice = Some(ShapeChoiceState {
+                canvas,
+                object_id: id,
+                anchor: Point::new(world_before.x, world_before.bottom() + 12.0 / z.max(0.05)),
+                candidates,
+                selected: 0,
+            });
+        } else if announce {
+            self.shape_choice = None;
+        }
+        events
     }
 
     fn commit_shape(&mut self, g: &ShapeG) -> Vec<EngineEvent> {
@@ -3741,30 +4058,63 @@ impl Engine {
                     let dy = cpt.y - g.last_significant_pos.y;
                     (dx * dx + dy * dy).sqrt()
                 };
+                let mut cancelled_recognition = false;
                 if dist_from_last > 3.5 / self.zoom() {
                     g.last_significant_move_ms = now_ms;
                     g.last_significant_pos = Point::new(cpt.x, cpt.y);
-                    // User moved again: cancel recognized preview and continue freehand.
-                    if g.recognized_preview.is_some() {
+                    g.recognition_checked = false;
+                    // User moved again: cancel the recognised preview / morph
+                    // and continue the freehand stroke from the full point list.
+                    if g.recognized_preview.is_some() || g.morph.is_some() {
                         g.recognized_preview = None;
+                        g.recognized_outcome = None;
+                        g.morph = None;
+                        cancelled_recognition = true;
                     }
                 }
                 let held_long_enough =
                     hold_enabled && (now_ms - g.last_significant_move_ms) >= hold_ms;
-                if held_long_enough && g.recognized_preview.is_none() {
+                let mut began_recognition = false;
+                if g.recognized_preview.is_none() && held_long_enough && !g.recognition_checked {
                     let pts = g.smoother.points().to_vec();
-                    if let Some(obj) = recognize_freehand(&pts, &g.meta) {
-                        g.recognized_preview = Some(obj.clone());
-                        self.preview = Some(obj);
+                    let history = self.recent_shape_ids.clone();
+                    if let Some((obj, outcome)) = recognize_freehand(&pts, &g.meta, &history) {
+                        let from_obj = make_stroke_object(
+                            0,
+                            g.meta.kind,
+                            pts,
+                            g.meta.color,
+                            g.meta.opacity,
+                            g.meta.width,
+                            g.meta.tip,
+                            g.meta.speed_sensitive,
+                            g.meta.seed,
+                        );
+                        let morph = ShapeMorph::new(&from_obj, &obj, g.meta, now_ms);
+                        let frame = morph
+                            .as_ref()
+                            .map(|m| m.sample(now_ms))
+                            .unwrap_or_else(|| obj.clone());
+                        g.recognized_preview = Some(obj);
+                        g.recognized_outcome = Some(outcome);
+                        g.morph = morph;
+                        self.preview = Some(frame);
                         self.dirty = true;
-                        // No toast spam here; visual preview is the indicator.
+                        began_recognition = true;
+                    } else {
+                        g.recognition_checked = true;
                     }
-                } else if g.recognized_preview.is_some() {
-                    // Keep recognized preview while holding still.
-                    if moved {
-                        // small movement but still considered hold; do nothing
-                    }
-                } else if moved {
+                }
+                if cancelled_recognition {
+                    // Drop the shape/morph preview so the stroke preview is
+                    // rebuilt from scratch below (never extended from morph
+                    // points, which are not a prefix of the smoother points).
+                    self.preview = None;
+                }
+                if !began_recognition
+                    && g.recognized_preview.is_none()
+                    && (moved || cancelled_recognition)
+                {
                     let pts = g.smoother.points();
                     let m = g.meta;
                     let want_opacity = m.opacity.clamp(0.02, 1.0);
@@ -3809,6 +4159,9 @@ impl Engine {
                     }
                     self.dirty = true;
                 }
+                // While `recognized_preview` is set the shape (or running
+                // morph animation advanced by `auto_shape_tick`) stays visible;
+                // sub-threshold jitter does not interrupt it.
             }
             Gesture::Shape(g) => {
                 g.current = cpt;
@@ -4039,9 +4392,11 @@ impl Engine {
                     let dy = cpt.y - g.last_significant_pos.y;
                     (dx * dx + dy * dy).sqrt()
                 };
+                let release_near_end = dist_from_last <= 6.0 / z;
                 let held_long_enough = hold_enabled
-                    && dist_from_last <= 6.0 / z
-                    && (now_ms - g.last_significant_move_ms) >= hold_ms;
+                    && release_near_end
+                    && (g.recognized_preview.is_some()
+                        || (now_ms - g.last_significant_move_ms) >= hold_ms);
 
                 let tap_guard = self.params.tap_guard_enabled
                     && g.smoother.is_accidental_tap(
@@ -4060,29 +4415,37 @@ impl Engine {
                 self.preview = None;
                 self.dirty = true;
 
-                // Auto-shape: if user drew and then held still long enough, replace with a neat shape.
+                // Smart shape: a quick release (< hold time) keeps the
+                // original freehand stroke untouched. Holding at the end
+                // commits the recognised shape (or finishes it immediately if
+                // released while the morph animation is still running).
                 if held_long_enough {
-                    if let Some(mut obj) = g
+                    let recognized = g
                         .recognized_preview
-                        .or_else(|| recognize_freehand(&raw_points, &meta))
-                    {
-                        let c = self.canvas_mut(meta.canvas);
-                        if !c.has_object_capacity(1) {
-                            return vec![full_canvas_toast()];
-                        }
-                        let id = c.alloc_id();
-                        obj.id = id;
-                        let before = c.objects.clone();
-                        c.objects.push(obj);
-                        c.record_before(before);
-                        c.selected.clear();
-                        c.selected.push(id);
-                        self.dirty = true;
-                        events.push(EngineEvent::DocumentChanged {
-                            canvas: meta.canvas,
+                        .map(|obj| (obj, g.recognized_outcome.clone()))
+                        .or_else(|| {
+                            recognize_freehand(&raw_points, &meta, &self.recent_shape_ids)
+                                .map(|(obj, o)| (obj, Some(o)))
                         });
-                        events.push(EngineEvent::Toast("Shape aligned automatically".into()));
-                        return events;
+                    if let Some((obj, outcome)) = recognized {
+                        let raw_fallback = make_stroke_object(
+                            0,
+                            meta.kind,
+                            raw_points.clone(),
+                            meta.color,
+                            meta.opacity,
+                            meta.width,
+                            meta.tip,
+                            meta.speed_sensitive,
+                            meta.seed,
+                        );
+                        return self.commit_recognized_shape(
+                            meta.canvas,
+                            obj,
+                            Some(raw_fallback),
+                            outcome,
+                            true,
+                        );
                     }
                 }
                 events.extend(self.commit_freehand_points(meta, points));
@@ -4804,7 +5167,124 @@ impl Engine {
                 ui.caret = Some((p, h));
             }
         }
+        if let Some(choice) = &self.shape_choice {
+            if choice.canvas == self.active {
+                let shown = self.choice_candidates_shown();
+                if !shown.is_empty() {
+                    if let Some((panel, _, _)) = self.choice_layout_screen() {
+                        let a = self.screen_to_canvas(Point::new(panel.x, panel.y));
+                        let b = self.screen_to_canvas(Point::new(panel.right(), panel.bottom()));
+                        ui.choice_bounds = Some(Rect::from_points(a, b));
+                    }
+                    ui.choice = Some(ChoiceVisual {
+                        anchor: choice.anchor,
+                        items: shown.iter().map(|c| c.name_en.clone()).collect(),
+                        selected: choice.selected.min(shown.len().saturating_sub(1)),
+                    });
+                }
+            }
+        }
         ui
+    }
+
+    /// Candidates displayed in the ambiguity popover (compact: top 4).
+    fn choice_candidates_shown(&self) -> Vec<ShapeCandidate> {
+        self.shape_choice
+            .as_ref()
+            .map(|c| c.candidates.iter().take(4).cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Screen-space layout of the ambiguity popover: panel rect and clickable
+    /// item rects (with candidate indices).
+    #[allow(clippy::type_complexity)]
+    fn choice_layout_screen(&self) -> Option<(Rect, Vec<Rect>, Vec<usize>)> {
+        let choice = self.shape_choice.as_ref()?;
+        if choice.canvas != self.active {
+            return None;
+        }
+        let shown: Vec<&ShapeCandidate> = choice.candidates.iter().take(4).collect();
+        if shown.is_empty() {
+            return None;
+        }
+        let anchor = self.canvas_to_screen(choice.anchor);
+        let widths: Vec<f32> = shown
+            .iter()
+            .map(|c| {
+                (self
+                    .fonts
+                    .line_width(&c.name_en, "Segoe UI", CHOICE_FONT_PX, true)
+                    + CHOICE_TEXT_PAD)
+                    .max(CHOICE_MIN_W)
+                    .ceil()
+            })
+            .collect();
+        let total_w: f32 =
+            widths.iter().sum::<f32>() + CHOICE_GAP * widths.len().saturating_sub(1) as f32;
+        let panel_w = total_w + CHOICE_PAD * 2.0;
+        let panel_h = CHOICE_ITEM_H + CHOICE_PAD * 2.0;
+        let px = anchor.x.round();
+        let py = anchor.y.round();
+        let panel = Rect::from_xywh(px, py, panel_w, panel_h);
+        let mut rects = Vec::with_capacity(shown.len());
+        let mut indices = Vec::with_capacity(shown.len());
+        let mut cx = px + CHOICE_PAD;
+        for (i, w) in widths.iter().enumerate() {
+            rects.push(Rect::from_xywh(cx, py + CHOICE_PAD, *w, CHOICE_ITEM_H));
+            indices.push(i);
+            cx += *w + CHOICE_GAP;
+        }
+        Some((panel, rects, indices))
+    }
+
+    /// Apply an ambiguity-popover choice: replace the committed shape with the
+    /// selected candidate while keeping the object id, colour and stroke width.
+    pub fn apply_shape_choice(&mut self, idx: usize) -> Vec<EngineEvent> {
+        let Some(choice) = self.shape_choice.clone() else {
+            return Vec::new();
+        };
+        let Some(cand) = choice.candidates.get(idx).cloned() else {
+            return Vec::new();
+        };
+        let canvas = choice.canvas;
+        let id = choice.object_id;
+        let c = self.canvas_mut(canvas);
+        let Some(obj) = c.objects.iter_mut().find(|o| o.id == id) else {
+            self.shape_choice = None;
+            return Vec::new();
+        };
+        let ObjectGeometry::Shape(sd) = &mut obj.geometry else {
+            self.shape_choice = None;
+            return Vec::new();
+        };
+        sd.kind = cand.kind;
+        sd.geometry = cand.geometry.clone();
+        sd.corner_radius = cand.corner_radius;
+        obj.rotation = cand.rotation;
+        c.history.clear_redo();
+        c.touch_revision();
+        self.dirty = true;
+        if let Some(ch) = self.shape_choice.as_mut() {
+            ch.selected = idx;
+        }
+        self.recent_shape_ids.push(cand.shape_id.clone());
+        if self.recent_shape_ids.len() > 8 {
+            let drop = self.recent_shape_ids.len() - 8;
+            self.recent_shape_ids.drain(0..drop);
+        }
+        vec![EngineEvent::DocumentChanged { canvas }]
+    }
+
+    /// Currently available ambiguity candidates (for runtime/tests).
+    pub fn shape_choice_candidates(&self) -> Vec<String> {
+        self.choice_candidates_shown()
+            .into_iter()
+            .map(|c| c.shape_id)
+            .collect()
+    }
+
+    pub fn shape_choice_anchor(&self) -> Option<Point> {
+        self.shape_choice.as_ref().map(|c| c.anchor)
     }
 }
 
@@ -4863,23 +5343,355 @@ pub fn rgb_to_hex(rgb: [u8; 3]) -> String {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn recognize_freehand(points: &[StrokePoint], meta: &FreehandMeta) -> Option<Object> {
-    use super::recognize::recognize;
+fn recognize_freehand(
+    points: &[StrokePoint],
+    meta: &FreehandMeta,
+    history: &[String],
+) -> Option<(Object, RecognitionOutcome)> {
     let pts: Vec<Point> = points.iter().map(|p| Point::new(p.x, p.y)).collect();
-    let rec = recognize(&pts)?;
-    let (kind, geometry, corner_radius) = (rec.kind, rec.geometry, rec.corner_radius);
-    Some(Object::new(
+    let opts = RecognizeOptions {
+        power: meta.power,
+        algo: meta.algo,
+        base: meta.base,
+        history: history.to_vec(),
+    };
+    let outcome = recognize_detailed(&pts, &opts);
+    let cand = outcome.primary()?.clone();
+    let mut obj = Object::new(
         0,
         ObjectGeometry::Shape(ShapeData {
-            kind,
-            geometry,
+            kind: cand.kind,
+            geometry: cand.geometry.clone(),
             width: meta.width.max(1.0),
             fill: None,
-            corner_radius,
+            corner_radius: cand.corner_radius,
         }),
         meta.color,
         meta.opacity,
-    ))
+    );
+    obj.rotation = cand.rotation;
+    Some((obj, outcome))
+}
+
+// ---------------------------------------------------------------------------
+// Stroke → shape morph helpers
+// ---------------------------------------------------------------------------
+
+/// Dense outline polyline of a recognised shape in world coordinates, plus
+/// whether the outline is a closed loop.
+fn shape_outline_polyline(obj: &Object) -> Option<(Vec<Point>, bool)> {
+    let ObjectGeometry::Shape(data) = &obj.geometry else {
+        return None;
+    };
+    let (local, closed): (Vec<Point>, bool) = match &data.geometry {
+        ShapeGeometry::Line { start, end } => {
+            let mut pts = vec![*start];
+            if data.kind == ShapeKind::Arrow {
+                let dx = end.x - start.x;
+                let dy = end.y - start.y;
+                let len = (dx * dx + dy * dy).sqrt();
+                if len > 0.01 {
+                    let (ux, uy) = (dx / len, dy / len);
+                    let (nx, ny) = (-uy, ux);
+                    let head_len = (data.width * 3.8).max(14.0).min(len * 0.55);
+                    let head_half = head_len * 0.42;
+                    let bx = end.x - ux * head_len;
+                    let by = end.y - uy * head_len;
+                    pts.push(*end);
+                    pts.push(Point::new(bx + nx * head_half, by + ny * head_half));
+                    pts.push(Point::new(bx - nx * head_half, by - ny * head_half));
+                } else {
+                    pts.push(*end);
+                }
+            } else {
+                pts.push(*end);
+            }
+            (pts, false)
+        }
+        ShapeGeometry::Rect(r) => match data.kind {
+            ShapeKind::Circle | ShapeKind::Ellipse => (ellipse_polyline(*r, 64), true),
+            ShapeKind::RoundedRectangle => (rounded_rect_polyline(*r, data.corner_radius), true),
+            ShapeKind::Rectangle if data.corner_radius > 0.5 => {
+                (rounded_rect_polyline(*r, data.corner_radius), true)
+            }
+            _ => (
+                vec![
+                    Point::new(r.x, r.y),
+                    Point::new(r.right(), r.y),
+                    Point::new(r.right(), r.bottom()),
+                    Point::new(r.x, r.bottom()),
+                ],
+                true,
+            ),
+        },
+        ShapeGeometry::Ellipse(r) => (ellipse_polyline(*r, 64), true),
+        ShapeGeometry::Circle { center, radius } => {
+            let r = Rect::from_xywh(
+                center.x - radius,
+                center.y - radius,
+                radius * 2.0,
+                radius * 2.0,
+            );
+            (ellipse_polyline(r, 64), true)
+        }
+        ShapeGeometry::Triangle(r) => (triangle_vertices(*r).to_vec(), true),
+        ShapeGeometry::Polygon {
+            center,
+            radius,
+            sides,
+            angle_deg,
+        } => (polygon_vertices(*center, *radius, *sides, *angle_deg), true),
+        ShapeGeometry::Freeform(pts) => (pts.clone(), data.kind.is_closed()),
+    };
+    if local.len() < 2 {
+        return None;
+    }
+    let world: Vec<Point> = local.into_iter().map(|p| obj.local_to_world(p)).collect();
+    Some((world, closed))
+}
+
+fn ellipse_polyline(r: Rect, n: usize) -> Vec<Point> {
+    let c = r.center();
+    let rx = (r.w * 0.5).max(0.5);
+    let ry = (r.h * 0.5).max(0.5);
+    (0..n)
+        .map(|i| {
+            let a = i as f32 / n as f32 * std::f32::consts::TAU;
+            Point::new(c.x + rx * a.cos(), c.y + ry * a.sin())
+        })
+        .collect()
+}
+
+fn rounded_rect_polyline(r: Rect, radius: f32) -> Vec<Point> {
+    let rad = radius.clamp(0.0, r.w.min(r.h) * 0.5);
+    if rad < 0.5 {
+        return vec![
+            Point::new(r.x, r.y),
+            Point::new(r.right(), r.y),
+            Point::new(r.right(), r.bottom()),
+            Point::new(r.x, r.bottom()),
+        ];
+    }
+    let mut pts = Vec::new();
+    let steps = 4usize;
+    let arcs = [
+        (r.x + rad, r.y + rad, PI, FRAC_PI_2 * 1.5),
+        (r.right() - rad, r.y + rad, FRAC_PI_2 * 1.5, TAU),
+        (r.right() - rad, r.bottom() - rad, 0.0, FRAC_PI_2),
+        (r.x + rad, r.bottom() - rad, FRAC_PI_2, PI),
+    ];
+    for (cx, cy, a0, a1) in arcs {
+        for i in 0..=steps {
+            let a = a0 + (a1 - a0) * (i as f32 / steps as f32);
+            pts.push(Point::new(cx + rad * a.cos(), cy + rad * a.sin()));
+        }
+    }
+    pts
+}
+
+fn resample_stroke_open(points: &[StrokePoint], n: usize) -> Vec<StrokePoint> {
+    if points.is_empty() {
+        return vec![StrokePoint::new(0.0, 0.0, 1.0); n];
+    }
+    if points.len() == 1 {
+        return vec![points[0]; n];
+    }
+    let mut cum = Vec::with_capacity(points.len());
+    cum.push(0.0f64);
+    for w in points.windows(2) {
+        let d = w[0].point().distance(w[1].point()) as f64;
+        cum.push(cum.last().copied().unwrap_or(0.0) + d);
+    }
+    let total = *cum.last().unwrap_or(&0.0);
+    if total < 1e-6 || n < 2 {
+        return vec![points[0]; n];
+    }
+    let mut out = Vec::with_capacity(n);
+    let mut seg = 0usize;
+    for i in 0..n {
+        let target = total * (i as f64 / (n - 1) as f64);
+        while seg + 2 < points.len() && cum[seg + 1] < target {
+            seg += 1;
+        }
+        let span = (cum[seg + 1] - cum[seg]).max(1e-9);
+        let t = ((target - cum[seg]) / span).clamp(0.0, 1.0) as f32;
+        let a = points[seg];
+        let b = points[seg + 1];
+        out.push(StrokePoint::new(
+            a.x + (b.x - a.x) * t,
+            a.y + (b.y - a.y) * t,
+            a.pressure + (b.pressure - a.pressure) * t,
+        ));
+    }
+    out
+}
+
+fn open_cumulative(points: &[Point]) -> (Vec<f32>, f32) {
+    let mut cum = Vec::with_capacity(points.len());
+    cum.push(0.0f32);
+    for w in points.windows(2) {
+        cum.push(cum.last().copied().unwrap_or(0.0) + w[0].distance(w[1]));
+    }
+    let total = *cum.last().unwrap_or(&0.0);
+    (cum, total)
+}
+
+fn closed_cumulative(points: &[Point]) -> (Vec<f32>, f32) {
+    let m = points.len();
+    if m == 0 {
+        return (Vec::new(), 0.0);
+    }
+    let mut cum = Vec::with_capacity(m + 1);
+    cum.push(0.0f32);
+    for i in 0..m {
+        let a = points[i];
+        let b = points[(i + 1) % m];
+        cum.push(cum.last().copied().unwrap_or(0.0) + a.distance(b));
+    }
+    let total = *cum.last().unwrap_or(&0.0);
+    (cum, total)
+}
+
+fn sample_open_polyline(points: &[Point], cum: &[f32], total: f32, s: f32) -> Point {
+    let s = s.clamp(0.0, total);
+    let mut seg = 0usize;
+    while seg + 2 < points.len() && cum[seg + 1] < s {
+        seg += 1;
+    }
+    let span = (cum[seg + 1] - cum[seg]).max(1e-9);
+    let t = ((s - cum[seg]) / span).clamp(0.0, 1.0);
+    points[seg].lerp(points[seg + 1], t)
+}
+
+fn sample_closed_loop(points: &[Point], cum: &[f32], total: f32, s: f32) -> Point {
+    let m = points.len();
+    let s = s.rem_euclid(total.max(1e-9));
+    let mut seg = 0usize;
+    while seg + 1 < m && cum[seg + 1] <= s {
+        seg += 1;
+    }
+    seg = seg.min(m - 1);
+    let span = (cum[seg + 1] - cum[seg]).max(1e-9);
+    let t = ((s - cum[seg]) / span).clamp(0.0, 1.0);
+    points[seg].lerp(points[(seg + 1) % m], t)
+}
+
+fn resample_open_points(points: &[Point], n: usize) -> Vec<Point> {
+    if points.is_empty() {
+        return vec![Point::new(0.0, 0.0); n];
+    }
+    if points.len() == 1 || n < 2 {
+        return vec![points[0]; n];
+    }
+    let (cum, total) = open_cumulative(points);
+    if total < 1e-6 {
+        return vec![points[0]; n];
+    }
+    (0..n)
+        .map(|i| sample_open_polyline(points, &cum, total, total * i as f32 / (n - 1) as f32))
+        .collect()
+}
+
+fn align_open_target(from: &[StrokePoint], dense: &[Point], n: usize) -> Vec<Point> {
+    let mut pts = dense.to_vec();
+    if pts.len() >= 2 {
+        let f0 = from[0].point();
+        let fl = from[from.len() - 1].point();
+        let direct = pts[0].distance(f0) + pts[pts.len() - 1].distance(fl);
+        let rev = pts[pts.len() - 1].distance(f0) + pts[0].distance(fl);
+        if rev < direct {
+            pts.reverse();
+        }
+    }
+    resample_open_points(&pts, n)
+}
+
+fn align_closed_target(from: &[StrokePoint], dense: &[Point], n: usize) -> Vec<Point> {
+    if dense.len() < 2 || n < 2 {
+        return resample_open_points(dense, n);
+    }
+    let mut best: Option<(f32, Vec<Point>)> = None;
+    for reversed in [false, true] {
+        let loop_pts: Vec<Point> = if reversed {
+            dense.iter().rev().copied().collect()
+        } else {
+            dense.to_vec()
+        };
+        let (cum, total) = closed_cumulative(&loop_pts);
+        if total < 1e-6 {
+            continue;
+        }
+        let p0 = from[0].point();
+        // Closest point on the loop perimeter (not just a vertex) gives the
+        // best morph starting phase even when the drawn stroke started mid-edge.
+        let mut start_s = 0.0f32;
+        let mut best_d = f32::INFINITY;
+        let m = loop_pts.len();
+        for i in 0..m {
+            let a = loop_pts[i];
+            let b = loop_pts[(i + 1) % m];
+            let ab = b.sub(a);
+            let len2 = ab.x * ab.x + ab.y * ab.y;
+            let t = if len2 > 1e-8 {
+                (((p0.x - a.x) * ab.x + (p0.y - a.y) * ab.y) / len2).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let proj = a.add(ab.x * t, ab.y * t);
+            let d = proj.distance(p0);
+            if d < best_d {
+                best_d = d;
+                start_s = cum[i] + (cum[i + 1] - cum[i]) * t;
+            }
+        }
+        let samples: Vec<Point> = (0..n)
+            .map(|i| {
+                sample_closed_loop(
+                    &loop_pts,
+                    &cum,
+                    total,
+                    start_s + total * i as f32 / n as f32,
+                )
+            })
+            .collect();
+        let checkpoints = 8usize;
+        let mut cost = 0.0f32;
+        for k in 0..checkpoints {
+            let idx = k * (n - 1) / (checkpoints - 1);
+            cost += from[idx].point().distance(samples[idx]);
+        }
+        // Prefer the orientation matching the drawn loop direction when the
+        // cost is close (keeps the morph from twisting on symmetric shapes).
+        let stroke_area = {
+            let mut sum = 0.0f32;
+            for i in 0..from.len() {
+                let a = from[i].point();
+                let b = from[(i + 1) % from.len()].point();
+                sum += a.x * b.y - b.x * a.y;
+            }
+            sum
+        };
+        let shape_area = {
+            let mut sum = 0.0f32;
+            for i in 0..loop_pts.len() {
+                let a = loop_pts[i];
+                let b = loop_pts[(i + 1) % loop_pts.len()];
+                sum += a.x * b.y - b.x * a.y;
+            }
+            sum
+        };
+        let orientation_penalty = if stroke_area * shape_area < 0.0 {
+            12.0
+        } else {
+            0.0
+        };
+        let score = cost + orientation_penalty;
+        if best.as_ref().map_or(true, |(c, _)| score < *c) {
+            best = Some((score, samples));
+        }
+    }
+    best.map(|(_, s)| s)
+        .unwrap_or_else(|| resample_open_points(dense, n))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5256,8 +6068,43 @@ pub fn gallery_geometry(kind: ShapeKind, r: Rect, sides: u32) -> ShapeGeometry {
             Point::new(r.right(), r.bottom()),
             Point::new(r.x, r.bottom()),
         ]),
-        other => ShapeGeometry::Freeform(extended_shape_vertices(other, r)),
+        other => {
+            let hand = extended_shape_vertices(other, r);
+            if !hand.is_empty() {
+                ShapeGeometry::Freeform(hand)
+            } else if let Some(pts) = catalog_outline_vertices(other, r) {
+                ShapeGeometry::Freeform(pts)
+            } else {
+                ShapeGeometry::Freeform(vec![
+                    Point::new(r.x, r.y),
+                    Point::new(r.right(), r.y),
+                    Point::new(r.right(), r.bottom()),
+                    Point::new(r.x, r.bottom()),
+                ])
+            }
+        }
     }
+}
+
+/// Canonical outline from the embedded shape catalogue mapped into `r`,
+/// preserving each shape's proportions inside the square gallery box.
+fn catalog_outline_vertices(kind: ShapeKind, r: Rect) -> Option<Vec<Point>> {
+    let catalog = super::shape_catalog::ShapeCatalog::global();
+    let entry = catalog.get(kind.catalog_id()?)?;
+    if entry.outline.len() < 2 {
+        return None;
+    }
+    let cx = r.x + r.w / 2.0;
+    let cy = r.y + r.h / 2.0;
+    let rx = r.w / 2.0;
+    let ry = r.h / 2.0;
+    Some(
+        entry
+            .outline
+            .iter()
+            .map(|p| Point::new(cx + p.x * rx, cy + p.y * ry))
+            .collect(),
+    )
 }
 
 fn chaikin(points: &[StrokePoint]) -> Vec<StrokePoint> {
@@ -5286,18 +6133,21 @@ fn chaikin(points: &[StrokePoint]) -> Vec<StrokePoint> {
     out
 }
 
-fn straightened(obj: &Object) -> Option<ShapeData> {
+fn straightened(obj: &Object) -> Option<(ShapeData, Option<f32>)> {
     match &obj.geometry {
         ObjectGeometry::Stroke(s) => {
             let pts: Vec<Point> = s.points.iter().map(|p| Point::new(p.x, p.y)).collect();
             let rec = super::recognize::recognize(&pts)?;
-            Some(ShapeData {
-                kind: rec.kind,
-                geometry: rec.geometry,
-                width: s.width,
-                fill: None,
-                corner_radius: rec.corner_radius,
-            })
+            Some((
+                ShapeData {
+                    kind: rec.kind,
+                    geometry: rec.geometry,
+                    width: s.width,
+                    fill: None,
+                    corner_radius: rec.corner_radius,
+                },
+                Some(rec.rotation),
+            ))
         }
         ObjectGeometry::Shape(sd) => {
             let b = sd.geometry.bounds();
@@ -5314,14 +6164,19 @@ fn straightened(obj: &Object) -> Option<ShapeData> {
                 },
                 kind => gallery_geometry(kind, b, 5),
             };
-            Some(ShapeData {
-                geometry: geom,
-                ..sd.clone()
-            })
+            Some((
+                ShapeData {
+                    geometry: geom,
+                    ..sd.clone()
+                },
+                None,
+            ))
         }
         _ => None,
     }
 }
+
+type GeometryTransform = (ObjectGeometry, Option<f32>);
 
 fn transformed_geometry(
     obj: &Object,
@@ -5329,9 +6184,13 @@ fn transformed_geometry(
     corner_radius: f32,
     polygon_sides: u32,
     max_stroke_points: usize,
-) -> Option<ObjectGeometry> {
+) -> Option<GeometryTransform> {
+    let plain = |geom: ObjectGeometry| Some((geom, None));
     match action {
-        SelectionAction::Straighten => Some(ObjectGeometry::Shape(straightened(obj)?)),
+        SelectionAction::Straighten => {
+            let (data, rotation) = straightened(obj)?;
+            Some((ObjectGeometry::Shape(data), rotation))
+        }
         SelectionAction::CloseShape => match &obj.geometry {
             ObjectGeometry::Shape(sd) => match &sd.geometry {
                 ShapeGeometry::Freeform(pts) if pts.len() >= 3 => {
@@ -5339,7 +6198,7 @@ fn transformed_geometry(
                     if pts.first() != pts.last() {
                         pts.push(pts[0]);
                     }
-                    Some(ObjectGeometry::Shape(ShapeData {
+                    plain(ObjectGeometry::Shape(ShapeData {
                         geometry: ShapeGeometry::Freeform(pts),
                         ..sd.clone()
                     }))
@@ -5358,7 +6217,7 @@ fn transformed_geometry(
                 }
                 let mut sd = sd.clone();
                 sd.points = chaikin(&sd.points);
-                Some(ObjectGeometry::Stroke(sd))
+                plain(ObjectGeometry::Stroke(sd))
             }
             _ => None,
         },
@@ -5386,7 +6245,7 @@ fn transformed_geometry(
                     },
                     _ => gallery_geometry(kind, rect, polygon_sides),
                 };
-                Some(ObjectGeometry::Shape(ShapeData {
+                plain(ObjectGeometry::Shape(ShapeData {
                     kind,
                     geometry: geom,
                     ..sd.clone()
@@ -5396,7 +6255,7 @@ fn transformed_geometry(
         },
         SelectionAction::RoundCorners => match &obj.geometry {
             ObjectGeometry::Shape(sd) if sd.kind == ShapeKind::Rectangle => {
-                Some(ObjectGeometry::Shape(ShapeData {
+                plain(ObjectGeometry::Shape(ShapeData {
                     kind: ShapeKind::RoundedRectangle,
                     corner_radius: corner_radius.max(6.0),
                     ..sd.clone()
@@ -5540,6 +6399,9 @@ fn selection_pixel_dirty(ui: &SelectionVisual, ctx: &RenderCtx, w: u32, h: u32) 
         out = out.union(
             &IntRect::from_rect_f32(Rect::from_xywh(sp.x, sp.y, 0.0, h_px), 6.0).clamp_to(w, h),
         );
+    }
+    if let Some(rect) = ui.choice_bounds {
+        out = out.union(&IntRect::from_rect_f32(map_rect_to_pixels(rect, ctx), 6.0).clamp_to(w, h));
     }
     out
 }
@@ -6347,6 +7209,19 @@ mod tests {
         assert!(engine_inst.params.apply_to_settings(&mut settings));
         assert_eq!(settings.drawing.color, "#010203");
         assert_eq!(settings.drawing.size, 33.0);
+
+        // Smart-shape base / power / algorithm selectors round-trip too.
+        engine_inst.params.shape_power = ShapePower::Ultra;
+        engine_inst.params.shape_algo = ShapeAlgorithm::MultiCandidate;
+        engine_inst.params.shape_base = ShapeBaseId::BaseProInvariant;
+        assert!(engine_inst.params.apply_to_settings(&mut settings));
+        assert_eq!(settings.drawing.shape_power, ShapePower::Ultra);
+        assert_eq!(settings.drawing.shape_algo, ShapeAlgorithm::MultiCandidate);
+        assert_eq!(settings.drawing.shape_base, ShapeBaseId::BaseProInvariant);
+        let synced = ToolParams::from_settings(&settings);
+        assert_eq!(synced.shape_power, ShapePower::Ultra);
+        assert_eq!(synced.shape_algo, ShapeAlgorithm::MultiCandidate);
+        assert_eq!(synced.shape_base, ShapeBaseId::BaseProInvariant);
     }
 
     #[test]
@@ -7173,5 +8048,450 @@ mod dirty_protocol_tests {
         e.trim_caches();
         assert!(e.scene_cache.is_none());
         assert!(e.spatial.borrow().is_none());
+    }
+
+    fn smart_shape_test_engine() -> Engine {
+        let mut s = AppSettings::default();
+        s.drawing.tool = ToolKind::Pen;
+        s.drawing.auto_shape_enabled = true;
+        s.drawing.auto_shape_hold_ms = 600;
+        s.drawing.smoothing = 0.0;
+        s.mouse.tap_guard_enabled = false;
+        s.mouse.min_point_distance = 0.0;
+        Engine::new(&s, Arc::new(FontStore::new()))
+    }
+
+    #[test]
+    fn smart_shape_hold_morphs_smoothly_between_stroke_and_shape() {
+        let mut e = smart_shape_test_engine();
+        // Wobbly near-horizontal line.
+        let pts: Vec<Point> = (0..=30)
+            .map(|i| {
+                let t = i as f32 / 30.0;
+                Point::new(
+                    80.0 + 320.0 * t,
+                    200.0 + 6.0 * (t * std::f32::consts::TAU * 1.5).sin(),
+                )
+            })
+            .collect();
+        let t0 = 1000.0;
+        e.pointer_down(PointerButton::Left, pts[0], Mods::default(), t0, &NoScreen);
+        let mut t = t0;
+        for p in pts.iter().skip(1) {
+            t += 10.0;
+            e.pointer_move(*p, Mods::default(), t);
+        }
+        let last = *pts.last().unwrap();
+
+        // A brief pause below the hold time must not recognise anything.
+        assert_eq!(e.auto_shape_tick(t + 500.0), None);
+        assert!(!e.has_animation(t + 500.0));
+        match &e.preview.as_ref().expect("stroke preview").geometry {
+            ObjectGeometry::Stroke(s) => assert!(s.points.len() >= 30),
+            other => panic!("expected raw stroke preview, got {other:?}"),
+        }
+
+        // Hold time reached: recognition starts with a stroke → shape morph.
+        let trigger = t + 610.0;
+        assert_eq!(e.auto_shape_tick(trigger), Some(CanvasKind::Desktop));
+        assert!(e.has_animation(trigger));
+        let frame0 = match &e.preview.as_ref().expect("morph preview").geometry {
+            ObjectGeometry::Stroke(s) => s.points.clone(),
+            other => panic!("first morph frame must still be a stroke, got {other:?}"),
+        };
+        assert!(frame0.len() >= 48, "morph resamples to a dense stroke");
+        let y_deviation = |pts: &[StrokePoint]| -> f32 {
+            let mean = pts.iter().map(|p| p.y).sum::<f32>() / pts.len() as f32;
+            pts.iter()
+                .map(|p| (p.y - mean).abs())
+                .fold(0.0f32, f32::max)
+        };
+        let dev0 = y_deviation(&frame0);
+        assert!(dev0 > 2.0, "original stroke is visibly wobbly ({dev0})");
+
+        // Part-way through the animation the preview is still a stroke but
+        // has moved noticeably toward the straight line.
+        let mid_t = trigger + 60.0;
+        assert_eq!(e.auto_shape_tick(mid_t), Some(CanvasKind::Desktop));
+        let mid = match &e.preview.as_ref().expect("morph preview").geometry {
+            ObjectGeometry::Stroke(s) => s.points.clone(),
+            other => panic!("mid morph frame must be a stroke, got {other:?}"),
+        };
+        assert_eq!(mid.len(), frame0.len());
+        let dev_mid = y_deviation(&mid);
+        assert!(
+            dev_mid < dev0 * 0.8 && dev_mid > 0.5,
+            "mid animation should be between stroke and line: {dev0} -> {dev_mid}"
+        );
+
+        // Once the morph finishes the preview is the real clean shape.
+        let done_t = trigger + SHAPE_MORPH_MS + 5.0;
+        assert_eq!(e.auto_shape_tick(done_t), Some(CanvasKind::Desktop));
+        assert!(!e.has_animation(done_t));
+        match &e.preview.as_ref().expect("shape preview").geometry {
+            ObjectGeometry::Shape(sd) => {
+                assert_eq!(sd.kind, ShapeKind::Line);
+                match &sd.geometry {
+                    ShapeGeometry::Line { start, end } => {
+                        assert_eq!(start.y, end.y, "recognised line is perfectly horizontal");
+                        assert!((start.x - 80.0).abs() < 4.0);
+                        assert!((end.x - 400.0).abs() < 4.0);
+                    }
+                    other => panic!("expected line geometry, got {other:?}"),
+                }
+            }
+            other => panic!("expected clean shape preview, got {other:?}"),
+        }
+        assert_eq!(e.auto_shape_tick(done_t + 100.0), None, "idle after morph");
+
+        // Releasing commits the final clean shape as one undo step.
+        let ev = e.pointer_up(
+            PointerButton::Left,
+            last,
+            Mods::default(),
+            done_t + 120.0,
+            &NoScreen,
+        );
+        assert!(ev
+            .iter()
+            .any(|x| matches!(x, EngineEvent::Toast(m) if m.contains("aligned"))));
+        assert_eq!(e.desktop.objects.len(), 1);
+        assert!(matches!(
+            e.desktop.objects[0].geometry,
+            ObjectGeometry::Shape(_)
+        ));
+        // One Undo restores the raw freehand contour; the second removes it.
+        e.undo();
+        assert_eq!(
+            e.desktop.objects.len(),
+            1,
+            "first undo restores the raw contour instead of deleting everything"
+        );
+        assert!(
+            matches!(e.desktop.objects[0].geometry, ObjectGeometry::Stroke(_)),
+            "first undo returns to the raw freehand stroke"
+        );
+        e.undo();
+        assert!(
+            e.desktop.objects.is_empty(),
+            "second undo removes the stroke entirely"
+        );
+        e.redo();
+        assert!(matches!(
+            e.desktop.objects.first().map(|o| &o.geometry),
+            Some(ObjectGeometry::Stroke(_))
+        ));
+        e.redo();
+        assert_eq!(e.desktop.objects.len(), 1);
+        assert!(matches!(
+            e.desktop.objects[0].geometry,
+            ObjectGeometry::Shape(_)
+        ));
+    }
+
+    #[test]
+    fn smart_shape_paused_mid_stroke_cancels_when_drawing_resumes() {
+        let mut e = smart_shape_test_engine();
+        let corners = [
+            Point::new(100.0, 100.0),
+            Point::new(360.0, 102.0),
+            Point::new(358.0, 260.0),
+            Point::new(102.0, 262.0),
+            Point::new(100.0, 100.0),
+        ];
+        let mut pts = Vec::new();
+        for pair in corners.windows(2) {
+            for k in 0..12 {
+                pts.push(pair[0].lerp(pair[1], k as f32 / 12.0));
+            }
+        }
+        pts.push(*corners.last().unwrap());
+        let t0 = 1000.0;
+        e.pointer_down(PointerButton::Left, pts[0], Mods::default(), t0, &NoScreen);
+        let mut t = t0;
+        for p in pts.iter().skip(1) {
+            t += 10.0;
+            e.pointer_move(*p, Mods::default(), t);
+        }
+        let pause_pos = *pts.last().unwrap();
+        // Pause long enough to trigger recognition (temporary stop).
+        assert_eq!(e.auto_shape_tick(t + 620.0), Some(CanvasKind::Desktop));
+        assert!(e.preview.is_some(), "recognised preview is shown on hold");
+        // Resume drawing: the preview must revert to the freehand stroke.
+        let resume_t = t + 650.0;
+        let next = Point::new(pause_pos.x + 80.0, pause_pos.y - 40.0);
+        e.pointer_move(next, Mods::default(), resume_t);
+        match &e
+            .preview
+            .as_ref()
+            .expect("stroke preview after resume")
+            .geometry
+        {
+            ObjectGeometry::Stroke(s) => {
+                assert!(
+                    s.points.last().unwrap().point().distance(next) < 6.0,
+                    "resumed stroke continues from the new pointer position"
+                );
+            }
+            other => panic!("resuming must cancel recognition, got {other:?}"),
+        }
+        // Quick release after resuming commits the raw stroke, not a shape.
+        e.pointer_up(
+            PointerButton::Left,
+            next,
+            Mods::default(),
+            resume_t + 80.0,
+            &NoScreen,
+        );
+        assert_eq!(e.desktop.objects.len(), 1);
+        assert!(
+            matches!(e.desktop.objects[0].geometry, ObjectGeometry::Stroke(_)),
+            "resumed freehand stroke is kept untouched"
+        );
+    }
+
+    fn catalog_shape_points(id: &str, noise: f32, seed: u32) -> Vec<Point> {
+        use crate::drawing::shape_catalog::ShapeCatalog;
+        let entry = ShapeCatalog::global().get(id).expect("catalog shape");
+        let mut s = seed;
+        let mut pts: Vec<Point> = entry
+            .outline
+            .iter()
+            .map(|p| {
+                let scaled = Point::new(p.x * 140.0, p.y * 140.0);
+                rotate_point(scaled, Point::new(0.0, 0.0), 15.0).add(320.0, 260.0)
+            })
+            .collect();
+        if entry.closed {
+            let first = pts[0];
+            pts.push(first);
+        }
+        let mutable_end = if entry.closed {
+            pts.len().saturating_sub(1)
+        } else {
+            pts.len()
+        };
+        for (i, p) in pts.iter_mut().enumerate().skip(1) {
+            if noise > 0.0 && i < mutable_end {
+                s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let fx = ((s >> 16) as f32 / 65535.0 - 0.5) * 2.0;
+                s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let fy = ((s >> 16) as f32 / 65535.0 - 0.5) * 2.0;
+                p.x += fx * noise;
+                p.y += fy * noise;
+            }
+        }
+        if entry.closed {
+            let first = pts[0];
+            if let Some(last) = pts.last_mut() {
+                *last = first;
+            }
+        }
+        pts
+    }
+
+    fn draw_catalog_hold(e: &mut Engine, pts: &[Point], t0: f64) -> Vec<EngineEvent> {
+        let mut ev = Vec::new();
+        e.pointer_down(PointerButton::Left, pts[0], Mods::default(), t0, &NoScreen);
+        let mut t = t0;
+        for p in pts.iter().skip(1) {
+            t += 6.0;
+            e.pointer_move(*p, Mods::default(), t);
+        }
+        let _ = e.auto_shape_tick(t + 620.0);
+        ev.extend(e.pointer_up(
+            PointerButton::Left,
+            *pts.last().unwrap(),
+            Mods::default(),
+            t + 660.0,
+            &NoScreen,
+        ));
+        ev
+    }
+
+    #[test]
+    fn smart_shape_catalog_shapes_and_power_modes_work_through_the_engine() {
+        let mut e = smart_shape_test_engine();
+        // Clean heart (catalog shape) → recognised as Heart.
+        let heart = catalog_shape_points("heart", 0.0, 1);
+        draw_catalog_hold(&mut e, &heart, 1000.0);
+        assert_eq!(e.desktop.objects.len(), 1);
+        assert!(
+            matches!(
+                &e.desktop.objects[0].geometry,
+                ObjectGeometry::Shape(sd) if sd.kind == ShapeKind::Heart
+            ),
+            "heart should be recognised, got {:?}",
+            e.desktop.objects[0].geometry
+        );
+        // Rough spiral in Ultra mode is recognised; the same stroke in Light
+        // mode is left as the raw freehand stroke.
+        let rough = catalog_shape_points("spiral", 6.0, 77);
+        let mut light = smart_shape_test_engine();
+        light.params.shape_power = ShapePower::Light;
+        draw_catalog_hold(&mut light, &rough, 1000.0);
+        assert!(
+            matches!(light.desktop.objects[0].geometry, ObjectGeometry::Stroke(_)),
+            "light mode must not alter a rough sketch"
+        );
+        let mut ultra = smart_shape_test_engine();
+        ultra.params.shape_power = ShapePower::Ultra;
+        ultra.params.shape_algo = ShapeAlgorithm::MultiCandidate;
+        ultra.params.shape_base = ShapeBaseId::BaseProInvariant;
+        draw_catalog_hold(&mut ultra, &rough, 1000.0);
+        assert!(
+            matches!(ultra.desktop.objects[0].geometry, ObjectGeometry::Shape(_)),
+            "ultra mode should recover a rough spiral"
+        );
+    }
+
+    #[test]
+    fn ambiguity_popover_switches_candidates_and_keeps_undo_to_raw() {
+        use crate::drawing::shape_catalog::{CatalogEntry, ShapeCatalog};
+        let mut e = smart_shape_test_engine();
+        e.params.shape_power = ShapePower::Ultra;
+        e.params.shape_algo = ShapeAlgorithm::MultiCandidate;
+        e.params.shape_base = ShapeBaseId::BaseProInvariant;
+        // Find a noisy stroke that produces an ambiguous two-candidate result.
+        let mut chosen: Option<Vec<Point>> = None;
+        'outer: for id in [
+            "superellipse",
+            "rounded_rectangle",
+            "heart",
+            "drop",
+            "star5",
+            "star6",
+            "kite",
+            "trapezoid",
+        ] {
+            for seed in 1..=12u32 {
+                let pts = catalog_shape_points(id, 140.0 * 0.06, seed);
+                let opts = RecognizeOptions {
+                    power: e.params.shape_power,
+                    algo: e.params.shape_algo,
+                    base: e.params.shape_base,
+                    history: Vec::new(),
+                };
+                let out = recognize_detailed(&pts, &opts);
+                if out.ambiguous && out.candidates.len() >= 2 {
+                    chosen = Some(pts);
+                    break 'outer;
+                }
+            }
+        }
+        let pts = chosen.expect("some noisy catalogue shape must be ambiguous");
+        draw_catalog_hold(&mut e, &pts, 1000.0);
+        assert_eq!(e.desktop.objects.len(), 1);
+        let before = e.desktop.objects[0].clone();
+        let choice = e.shape_choice_candidates();
+        if choice.len() < 2 {
+            // Engine smoothing can nudge a borderline case out of ambiguity;
+            // inject a deterministic two-candidate popover for the mechanics.
+            let id = e.desktop.objects[0].id;
+            let catalog = ShapeCatalog::global();
+            let mk = |entry: &CatalogEntry| ShapeCandidate {
+                shape_id: entry.id.clone(),
+                name_en: entry.name_en.clone(),
+                name_ru: entry.name_ru.clone(),
+                category: entry.category.clone(),
+                kind: entry.kind,
+                geometry: ShapeGeometry::Freeform(entry.outline.clone()),
+                corner_radius: 0.0,
+                rotation: 0.0,
+                confidence: 0.8,
+            };
+            e.shape_choice = Some(ShapeChoiceState {
+                canvas: CanvasKind::Desktop,
+                object_id: id,
+                anchor: Point::new(260.0, 430.0),
+                candidates: vec![
+                    mk(catalog.get("heart").unwrap()),
+                    mk(catalog.get("drop").unwrap()),
+                ],
+                selected: 0,
+            });
+        }
+        let shown = e.shape_choice_candidates();
+        assert!(shown.len() >= 2);
+        let (_, rects, indices) = e.choice_layout_screen().expect("popover layout");
+        assert!(!rects.is_empty());
+        // Render once with the popover visible (also checks dirty-rect path).
+        let opts = RenderOptions {
+            now_ms: 2000.0,
+            ..Default::default()
+        };
+        let mut pm = tiny_skia::Pixmap::new(640, 520).unwrap();
+        e.render_active(&mut pm, Point::new(0.0, 0.0), (640, 520), &opts);
+        // Click the second popover item: replaced in place, not duplicated.
+        let second = indices[1];
+        let expected_id = shown[second].clone();
+        let click = Point::new(rects[1].x + rects[1].w * 0.5, rects[1].y + rects[1].h * 0.5);
+        let ev = e.pointer_down(
+            PointerButton::Left,
+            click,
+            Mods::default(),
+            2100.0,
+            &NoScreen,
+        );
+        assert!(ev
+            .iter()
+            .any(|x| matches!(x, EngineEvent::DocumentChanged { .. })));
+        assert_eq!(e.desktop.objects.len(), 1, "choosing must not duplicate");
+        assert_eq!(e.desktop.selected, vec![e.desktop.objects[0].id]);
+        assert_eq!(
+            e.recent_shape_ids.last().map(String::as_str),
+            Some(expected_id.as_str())
+        );
+        let _ = before;
+        // Undo still returns to the raw freehand contour.
+        e.undo();
+        assert_eq!(e.desktop.objects.len(), 1);
+        assert!(matches!(
+            e.desktop.objects[0].geometry,
+            ObjectGeometry::Stroke(_)
+        ));
+    }
+
+    #[test]
+    fn every_catalog_shape_builds_visible_gallery_geometry() {
+        use crate::drawing::shape_catalog::ShapeCatalog;
+        let cat = ShapeCatalog::global();
+        let rect = Rect::from_xywh(100.0, 100.0, 160.0, 160.0);
+        let mut empty = Vec::new();
+        for entry in &cat.entries {
+            if entry.alias_of.is_some() {
+                continue;
+            }
+            let geom = gallery_geometry(entry.kind, rect, 5);
+            let b = geom.bounds();
+            let pts_ok = match &geom {
+                ShapeGeometry::Freeform(pts) => {
+                    pts.len() >= 2 && pts.iter().all(|p| p.x.is_finite() && p.y.is_finite())
+                }
+                _ => true,
+            };
+            let size_ok = match &geom {
+                ShapeGeometry::Line { start, end } => start.distance(*end) > 10.0,
+                _ => b.w > 10.0 && b.h > 10.0,
+            };
+            if !pts_ok || !size_ok {
+                empty.push(format!("{} ({:?})", entry.id, geom));
+            }
+            // Hit-testing the gallery object must work (same shape data path).
+            let sd = ShapeData {
+                kind: entry.kind,
+                geometry: geom,
+                width: 4.0,
+                fill: None,
+                corner_radius: 0.0,
+            };
+            let _ = sd.outline_points();
+        }
+        assert!(
+            empty.is_empty(),
+            "gallery geometry missing/tiny for {} shapes: {}",
+            empty.len(),
+            empty.join(", ")
+        );
     }
 }

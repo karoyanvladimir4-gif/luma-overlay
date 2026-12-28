@@ -883,5 +883,16 @@
   "Balances animation smoothness against CPU, GPU and battery use while the overlay is active. Changes apply immediately.": "在叠加层启用时平衡动画流畅度与 CPU、GPU 和电池消耗。更改会立即生效。",
   "Energy saver": "节能",
   "Balanced": "均衡",
-  "Maximum performance": "最高性能"
+  "Maximum performance": "最高性能",
+  "Shape recognition base": "形状识别库",
+  "Correction power": "校正力度",
+  "Recognition algorithm": "识别算法",
+  "User / Geometric": "用户 / 几何",
+  "Engineering / Invariant": "工程 / 不变",
+  "Power light": "轻度",
+  "Power medium": "中度",
+  "Power ultra": "极限",
+  "Algorithm geometric": "几何",
+  "Algorithm vector invariant": "向量不变",
+  "Algorithm multi candidate": "多候选"
 }

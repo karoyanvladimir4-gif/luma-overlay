@@ -5,7 +5,7 @@
 use luma_overlay_lib::config::settings::{AppSettings, ExportScope, ExportSettings, WheelMode};
 use luma_overlay_lib::config::SettingsStore;
 use luma_overlay_lib::drawing::engine::*;
-use luma_overlay_lib::drawing::geometry::{Point, Rect};
+use luma_overlay_lib::drawing::geometry::{rotate_point, Point, Rect};
 use luma_overlay_lib::drawing::objects::*;
 use luma_overlay_lib::drawing::stroke::StrokeSmoother;
 use luma_overlay_lib::drawing::text::FontStore;
@@ -2907,6 +2907,385 @@ fn auto_shape_tick_aligns_while_the_button_is_still_held() {
         matches!(e.desktop.objects[0].geometry, ObjectGeometry::Shape(_)),
         "release after the aligned preview keeps the clean shape"
     );
+}
+
+#[test]
+fn smart_shape_quick_release_keeps_the_original_stroke() {
+    let mut e = make_engine_with(|s| {
+        s.drawing.tool = ToolKind::Pen;
+        s.drawing.auto_shape_enabled = true;
+        s.drawing.auto_shape_hold_ms = 600;
+        s.drawing.smoothing = 0.0;
+    });
+    let pts: Vec<Point> = (0..=20)
+        .map(|i| {
+            let t = i as f32 / 20.0;
+            Point::new(
+                80.0 + 320.0 * t,
+                200.0 + 5.0 * (t * std::f32::consts::TAU * 1.5).sin(),
+            )
+        })
+        .collect();
+    e.pointer_down(PointerButton::Left, pts[0], mods(), 1000.0, &NoScreen);
+    let mut t = 1000.0;
+    for p in pts.iter().skip(1) {
+        t += 20.0;
+        e.pointer_move(*p, mods(), t);
+    }
+    // Brief hesitation (well under the 500–700 ms hold window) must not
+    // trigger recognition.
+    assert_eq!(e.auto_shape_tick(t + 300.0), None);
+    assert!(e.has_preview());
+    // Immediate release keeps the raw freehand stroke.
+    e.pointer_up(
+        PointerButton::Left,
+        *pts.last().unwrap(),
+        mods(),
+        t + 320.0,
+        &NoScreen,
+    );
+    assert_eq!(e.desktop.objects.len(), 1);
+    assert!(
+        matches!(e.desktop.objects[0].geometry, ObjectGeometry::Stroke(_)),
+        "quick release must keep the freehand stroke unchanged"
+    );
+}
+
+#[test]
+fn smart_shape_hold_commits_clean_line_and_supports_undo_redo() {
+    let mut e = make_engine_with(|s| {
+        s.drawing.tool = ToolKind::Pen;
+        s.drawing.auto_shape_enabled = true;
+        s.drawing.auto_shape_hold_ms = 600;
+        s.drawing.smoothing = 0.0;
+    });
+    let pts: Vec<Point> = (0..=24)
+        .map(|i| {
+            let t = i as f32 / 24.0;
+            Point::new(80.0 + 320.0 * t, 220.0 + 4.0 * (t * 9.0).sin())
+        })
+        .collect();
+    e.pointer_down(PointerButton::Left, pts[0], mods(), 1000.0, &NoScreen);
+    let mut t = 1000.0;
+    for p in pts.iter().skip(1) {
+        t += 10.0;
+        e.pointer_move(*p, mods(), t);
+    }
+    // Hold still: recognition happens on the frame timer without any move.
+    assert_eq!(e.auto_shape_tick(t + 400.0), None, "too early");
+    assert_eq!(
+        e.auto_shape_tick(t + 610.0),
+        Some(CanvasKind::Desktop),
+        "hold at the end of the stroke recognises the shape"
+    );
+    // Release while the animation is still running commits the final shape.
+    let ev = e.pointer_up(
+        PointerButton::Left,
+        *pts.last().unwrap(),
+        mods(),
+        t + 650.0,
+        &NoScreen,
+    );
+    assert!(has_event(&ev, |x| matches!(
+        x,
+        EngineEvent::Toast(m) if m.contains("aligned")
+    )));
+    assert_eq!(e.desktop.objects.len(), 1);
+    match &e.desktop.objects[0].geometry {
+        ObjectGeometry::Shape(sd) => {
+            assert_eq!(sd.kind, ShapeKind::Line);
+            match &sd.geometry {
+                ShapeGeometry::Line { start, end } => {
+                    assert_eq!(start.y, end.y, "straight line is perfectly flat");
+                    assert!((start.y - 220.0).abs() < 3.0);
+                    assert!((start.x - 80.0).abs() < 4.0);
+                    assert!((end.x - 400.0).abs() < 4.0);
+                }
+                other => panic!("expected line geometry, got {other:?}"),
+            }
+        }
+        other => panic!("expected recognised shape, got {other:?}"),
+    }
+    // One undo restores the raw contour; a second undo removes it. Redo walks
+    // stroke → clean shape again.
+    e.undo();
+    assert_eq!(e.desktop.objects.len(), 1);
+    assert!(
+        matches!(e.desktop.objects[0].geometry, ObjectGeometry::Stroke(_)),
+        "first undo restores the raw freehand contour"
+    );
+    e.undo();
+    assert!(e.desktop.objects.is_empty());
+    e.redo();
+    assert!(matches!(
+        e.desktop.objects.first().map(|o| &o.geometry),
+        Some(ObjectGeometry::Stroke(_))
+    ));
+    e.redo();
+    assert_eq!(e.desktop.objects.len(), 1);
+    assert!(matches!(
+        e.desktop.objects[0].geometry,
+        ObjectGeometry::Shape(_)
+    ));
+}
+
+#[test]
+fn smart_shape_temporary_pause_cancels_when_pointer_draws_on() {
+    let mut e = make_engine_with(|s| {
+        s.drawing.tool = ToolKind::Pen;
+        s.drawing.auto_shape_enabled = true;
+        s.drawing.auto_shape_hold_ms = 600;
+        s.drawing.smoothing = 0.0;
+    });
+    let rect = Rect::from_xywh(100.0, 100.0, 260.0, 160.0);
+    let corners = [
+        Point::new(rect.x, rect.y),
+        Point::new(rect.right(), rect.y + 2.0),
+        Point::new(rect.right() - 2.0, rect.bottom()),
+        Point::new(rect.x + 2.0, rect.bottom() - 2.0),
+        Point::new(rect.x, rect.y + 1.0),
+    ];
+    let mut pts = Vec::new();
+    for pair in corners.windows(2) {
+        for k in 0..12 {
+            pts.push(pair[0].lerp(pair[1], k as f32 / 12.0));
+        }
+    }
+    pts.push(*corners.last().unwrap());
+    e.pointer_down(PointerButton::Left, pts[0], mods(), 1000.0, &NoScreen);
+    let mut t = 1000.0;
+    for p in pts.iter().skip(1) {
+        t += 10.0;
+        e.pointer_move(*p, mods(), t);
+    }
+    let pause_pos = *pts.last().unwrap();
+    assert_eq!(e.auto_shape_tick(t + 610.0), Some(CanvasKind::Desktop));
+    // Resume drawing immediately: the clean preview must be cancelled and the
+    // freehand stroke continues to the new pointer position.
+    let next = Point::new(pause_pos.x + 70.0, pause_pos.y - 30.0);
+    e.pointer_move(next, mods(), t + 630.0);
+    e.pointer_up(PointerButton::Left, next, mods(), t + 700.0, &NoScreen);
+    assert_eq!(e.desktop.objects.len(), 1);
+    match &e.desktop.objects[0].geometry {
+        ObjectGeometry::Stroke(s) => {
+            let last = s.points.last().unwrap().point();
+            assert!(
+                last.distance(next) < 8.0,
+                "stroke continues to the resumed point: {last:?}"
+            );
+        }
+        other => panic!("resumed drawing must stay freehand, got {other:?}"),
+    }
+}
+
+#[test]
+fn smart_shape_preserves_rotation_and_works_when_zoomed() {
+    let mut e = make_engine_with(|s| {
+        s.drawing.tool = ToolKind::Pen;
+        s.drawing.auto_shape_enabled = true;
+        s.drawing.auto_shape_hold_ms = 600;
+        s.drawing.smoothing = 0.0;
+    });
+    let canvas_center = Point::new(300.0, 250.0);
+    e.zoom_at(canvas_center, 2.0);
+    // Rotated 20° rough rectangle drawn in canvas space, converted to screen
+    // coordinates like real pointer input at 2× zoom.
+    let local = Rect::from_xywh(180.0, 190.0, 240.0, 120.0);
+    let corners = [
+        Point::new(local.x, local.y),
+        Point::new(local.right(), local.y + 2.0),
+        Point::new(local.right() - 2.0, local.bottom()),
+        Point::new(local.x + 2.0, local.bottom() - 2.0),
+        Point::new(local.x, local.y + 1.0),
+    ];
+    let mut pts = Vec::new();
+    for pair in corners.windows(2) {
+        for k in 0..12 {
+            let p = pair[0].lerp(pair[1], k as f32 / 12.0);
+            pts.push(rotate_point(p, Point::new(300.0, 250.0), 20.0));
+        }
+    }
+    pts.push(*pts.first().unwrap());
+    let screen: Vec<Point> = pts.iter().map(|p| e.canvas_to_screen(*p)).collect();
+    e.pointer_down(PointerButton::Left, screen[0], mods(), 1000.0, &NoScreen);
+    let mut t = 1000.0;
+    for p in screen.iter().skip(1) {
+        t += 8.0;
+        e.pointer_move(*p, mods(), t);
+    }
+    assert_eq!(e.auto_shape_tick(t + 610.0), Some(CanvasKind::Desktop));
+    e.pointer_up(
+        PointerButton::Left,
+        *screen.last().unwrap(),
+        mods(),
+        t + 650.0,
+        &NoScreen,
+    );
+    assert_eq!(e.desktop.objects.len(), 1);
+    let obj = &e.desktop.objects[0];
+    assert!(
+        (obj.rotation - 20.0).abs() < 3.0,
+        "rotation preserved: {}",
+        obj.rotation
+    );
+    match &obj.geometry {
+        ObjectGeometry::Shape(sd) => {
+            assert_eq!(sd.kind, ShapeKind::Rectangle);
+            match &sd.geometry {
+                ShapeGeometry::Rect(r) => {
+                    let c = r.center();
+                    assert!(
+                        (c.x - canvas_center.x).abs() < 4.0 && (c.y - canvas_center.y).abs() < 4.0,
+                        "canvas-space position preserved: {c:?}"
+                    );
+                    let (long, short) = (r.w.max(r.h), r.w.min(r.h));
+                    assert!((long - 240.0).abs() < 10.0, "long side {long}");
+                    assert!((short - 120.0).abs() < 10.0, "short side {short}");
+                }
+                other => panic!("expected rect geometry, got {other:?}"),
+            }
+        }
+        other => panic!("expected recognised rectangle, got {other:?}"),
+    }
+}
+
+#[test]
+fn smart_shape_recognizes_arrow_circle_and_star_on_hold() {
+    // Arrow: shaft + symmetric head drawn as one stroke.
+    let make_arrow_pts = |tail: Point, tip: Point| -> Vec<Point> {
+        let axis = tip.sub(tail);
+        let len = axis.length();
+        let u = Point::new(axis.x / len, axis.y / len);
+        let perp = Point::new(-u.y, u.x);
+        let back_len = 50.0 * 32.0f32.to_radians().cos();
+        let side_len = 50.0 * 32.0f32.to_radians().sin();
+        let base = tip.add(-u.x * back_len, -u.y * back_len);
+        let w1 = base.add(perp.x * side_len, perp.y * side_len);
+        let w2 = base.add(-perp.x * side_len, -perp.y * side_len);
+        let mut pts: Vec<Point> = (0..=20).map(|i| tail.lerp(tip, i as f32 / 20.0)).collect();
+        for i in 1..=8 {
+            pts.push(tip.lerp(w1, i as f32 / 8.0));
+        }
+        for i in 1..=8 {
+            pts.push(w1.lerp(w2, i as f32 / 8.0));
+        }
+        pts
+    };
+    let mut arrow_engine = make_engine_with(|s| {
+        s.drawing.tool = ToolKind::Pen;
+        s.drawing.auto_shape_enabled = true;
+        s.drawing.auto_shape_hold_ms = 600;
+        s.drawing.smoothing = 0.0;
+    });
+    let pts = make_arrow_pts(Point::new(60.0, 200.0), Point::new(420.0, 204.0));
+    arrow_engine.pointer_down(PointerButton::Left, pts[0], mods(), 1000.0, &NoScreen);
+    let mut t = 1000.0;
+    for p in pts.iter().skip(1) {
+        t += 8.0;
+        arrow_engine.pointer_move(*p, mods(), t);
+    }
+    assert_eq!(
+        arrow_engine.auto_shape_tick(t + 610.0),
+        Some(CanvasKind::Desktop)
+    );
+    arrow_engine.pointer_up(
+        PointerButton::Left,
+        *pts.last().unwrap(),
+        mods(),
+        t + 640.0,
+        &NoScreen,
+    );
+    match &arrow_engine.desktop.objects[0].geometry {
+        ObjectGeometry::Shape(sd) => {
+            assert_eq!(sd.kind, ShapeKind::Arrow);
+            match &sd.geometry {
+                ShapeGeometry::Line { start, end } => {
+                    assert_eq!(start.y, end.y, "arrow shaft snaps horizontal");
+                    assert!((start.x - 60.0).abs() < 6.0);
+                    assert!((end.x - 420.0).abs() < 6.0);
+                    assert!(end.x > start.x, "arrow keeps its direction");
+                }
+                other => panic!("expected line geometry, got {other:?}"),
+            }
+        }
+        other => panic!("expected arrow shape, got {other:?}"),
+    }
+
+    // Circle + five-point star.
+    let mut shape_engine = make_engine_with(|s| {
+        s.drawing.tool = ToolKind::Pen;
+        s.drawing.auto_shape_enabled = true;
+        s.drawing.auto_shape_hold_ms = 600;
+        s.drawing.smoothing = 0.0;
+    });
+    let circle: Vec<Point> = (0..=72)
+        .map(|i| {
+            let a = i as f32 / 72.0 * std::f32::consts::TAU;
+            Point::new(280.0 + 110.0 * a.cos(), 260.0 + 105.0 * a.sin())
+        })
+        .collect();
+    shape_engine.pointer_down(PointerButton::Left, circle[0], mods(), 1000.0, &NoScreen);
+    let mut ct = 1000.0;
+    for p in circle.iter().skip(1) {
+        ct += 8.0;
+        shape_engine.pointer_move(*p, mods(), ct);
+    }
+    assert_eq!(
+        shape_engine.auto_shape_tick(ct + 610.0),
+        Some(CanvasKind::Desktop)
+    );
+    shape_engine.pointer_up(
+        PointerButton::Left,
+        *circle.last().unwrap(),
+        mods(),
+        ct + 640.0,
+        &NoScreen,
+    );
+    match &shape_engine.desktop.objects[0].geometry {
+        ObjectGeometry::Shape(sd) => assert_eq!(sd.kind, ShapeKind::Circle),
+        other => panic!("expected circle, got {other:?}"),
+    }
+
+    // Star on a new canvas object (deselect and draw).
+    let verts: Vec<Point> = (0..10)
+        .map(|i| {
+            let a = (-90.0 + i as f32 * 36.0).to_radians();
+            let r = if i % 2 == 0 { 100.0 } else { 44.0 };
+            Point::new(620.0 + r * a.cos(), 260.0 + r * a.sin())
+        })
+        .collect();
+    let mut star = Vec::new();
+    for i in 0..10 {
+        let a = verts[i];
+        let b = verts[(i + 1) % 10];
+        for k in 0..=8 {
+            star.push(a.lerp(b, k as f32 / 8.0));
+        }
+    }
+    star.push(verts[0]);
+    let st0 = ct + 2000.0;
+    shape_engine.pointer_down(PointerButton::Left, star[0], mods(), st0, &NoScreen);
+    let mut st = st0;
+    for p in star.iter().skip(1) {
+        st += 8.0;
+        shape_engine.pointer_move(*p, mods(), st);
+    }
+    assert_eq!(
+        shape_engine.auto_shape_tick(st + 610.0),
+        Some(CanvasKind::Desktop)
+    );
+    shape_engine.pointer_up(
+        PointerButton::Left,
+        *star.last().unwrap(),
+        mods(),
+        st + 640.0,
+        &NoScreen,
+    );
+    assert_eq!(shape_engine.desktop.objects.len(), 2);
+    match &shape_engine.desktop.objects[1].geometry {
+        ObjectGeometry::Shape(sd) => assert_eq!(sd.kind, ShapeKind::Star),
+        other => panic!("expected star, got {other:?}"),
+    }
 }
 
 // ---------------------------------------------------------------------------

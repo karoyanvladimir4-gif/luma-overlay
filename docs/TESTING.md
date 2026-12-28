@@ -10,12 +10,12 @@
 |---|---|
 | `cargo fmt --manifest-path src-tauri/Cargo.toml --check` | PASS |
 | `cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets --locked -- -D warnings` | PASS, 0 предупреждений |
-| `cargo test --manifest-path src-tauri/Cargo.toml --all-targets --locked` | PASS: **455 passed, 0 failed, 1 ignored** (длинный soak) |
+| `cargo test --manifest-path src-tauri/Cargo.toml --all-targets --locked` | PASS: **488 passed, 0 failed, 1 ignored** (длинный soak) |
 | `cargo test -p luma-setup-tools --locked` | PASS: 24 теста |
 | `cargo test -p luma-setup-tools --features test-hooks --locked` | PASS: 24 теста |
 | `node --check ui/app.js` | PASS |
 | `node --test "ui/tests/*.test.cjs"` | PASS: 52 теста |
-| `node scripts/audit-i18n.cjs` | PASS: 885 ключей × 13 локалей, 0 пропусков/битых строк |
+| `node scripts/audit-i18n.cjs` | PASS: 896 ключей × 13 локалей, 0 пропусков/битых строк |
 | `cargo deny --manifest-path src-tauri/Cargo.toml check` | PASS (лицензии, запреты, источники, advisories) |
 | `cargo deny --manifest-path setup-tools/Cargo.toml check` | PASS |
 | `cargo audit --file Cargo.lock` | выполняется в CI как информационный шаг |
@@ -41,7 +41,7 @@
 ### 1.4. UI и локализация
 
 - `ui/tests/*.test.cjs` — 52 Node-теста: контракты разметки/доступности, темы и контраст, i18n-бэкенд (перевод составных сообщений Rust и шаблонов), поведение UI-функций, устойчивость к данным.
-- `scripts/audit-i18n.cjs` — паритет 885 ключей во всех 13 локалях, плейсхолдеры, HTML-теги, краевые пробелы, битые символы (`U+FFFD`), отсутствие непереведённых литералов и атрибутов в `index.html`.
+- `scripts/audit-i18n.cjs` — паритет 896 ключей во всех 13 локалях, плейсхолдеры, HTML-теги, краевые пробелы, битые символы (`U+FFFD`), отсутствие непереведённых литералов и атрибутов в `index.html`.
 - `scripts/audit-ui.cjs` — запуск реального portable-exe с изолированным профилем WebView2, обход всех 11 страниц (горизонтальный overflow, объём контента), проверка языков (ru/hy и все 13), записи хоткеев, self-check, экспорта, сессий, палитры, узкого окна 480 px, утечек английских строк и ошибок консоли/CSP. Последний прогон: **0 находок**; скриншоты и `audit-evidence.json` пишутся в `reports/audit-ui/` (каталог в `.gitignore`).
 
 ### 1.5. E2E и ресурсы

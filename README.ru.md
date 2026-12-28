@@ -16,7 +16,7 @@
 - **Рендер.** Слоистый `SceneCache` (`base` + `objects_layer` + композит), dirty-rect презентация через `UpdateLayeredWindowIndirect`/`prcDirty`, AVX2/SSE2 swizzle и заливка, revision-счётчик сцены, пространственный индекс, LRU-кэши по байтам, инкрементальный smooth-путь и предпросмотр spotlight без отключения кэша.
 - **Win32 и память.** Цикл оверлея на `MsgWaitForMultipleObjectsEx` с дедлайнами (без `WM_TIMER`), `SetWinEventHook` для цели Above-app, адаптивный watchdog хоткеев, кэш курсоров, prewarm pixmap/DIB и текстовых layout'ов, освобождение тёплых буферов через 10 минут простоя и при нехватке памяти.
 - **Надёжность и поставка.** Атомарная запись настроек с `MoveFileExW(REPLACE_EXISTING | WRITE_THROUGH)` и повторами, ротация трёх резервных копий, подписанный срок действия манифеста обновления (Ed25519, `not_after_unix_ms`), golden-image/property/soak/fault-тесты, бенчмарки с CI-порогом 20 %.
-- **Локализация.** 13 языков, **885 ключей** в каждом, включая серверные сообщения Rust и подсказки; проверка `node scripts/audit-i18n.cjs` запускается в CI.
+- **Локализация.** 13 языков, **896 ключей** в каждом, включая серверные сообщения Rust и подсказки; проверка `node scripts/audit-i18n.cjs` запускается в CI.
 - **Документация.** [docs/CHANGELOG.md](docs/CHANGELOG.md), [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/TESTING.md](docs/TESTING.md), [docs/HARDWARE_MATRIX.md](docs/HARDWARE_MATRIX.md), [docs/RELEASE_CHECKLIST.md](docs/RELEASE_CHECKLIST.md).
 
 Архив изменений 1.2.0 и 1.0.x — в [docs/CHANGELOG.md](docs/CHANGELOG.md).
@@ -50,13 +50,14 @@
 - **Быстрые действия на панели:** flyout с ползунком размера шрифта (8–300 px) и 24 командами одним кликом (жирный, выравнивание, давление пера, авто-фигуры, привязка к сетке, сглаживание, выделить всё, дублировать, удалить, порядок, копировать/вставить, зум, сброс вида, ориентация панели, смена фона, сохранить сессию, копировать рисунок в буфер); горизонтальные кнопки `A−`/`A+`. Отключается в `Appearance → Overlay toolbar`.
 - **Экспорт:** PNG (прозрачный/на подложке) и JPEG (качество 40–100), область «все дисплеи / выбранная область / содержимое панели», масштаб 0.25×–4×, живой предпросмотр, атомарная запись, «Reveal in Explorer», быстрый экспорт `Ctrl+E`.
 - **Графические планшеты (Windows Ink / `WM_POINTER`):** давление и наклон для каждой точки штриха, перевёрнутый стилус/ластик, боковая кнопка как панорама, palm rejection; переключатели — в `Drawing → Stroke feel`.
+- **Smart Shape Recognition & Auto-Correction (как в Apple Notes):** нарисуйте фигуру от руки мышью, пером или пальцем и задержите указатель в последней точке примерно на 600 мс (окно 500–700 мс, настраивается). Все 112 фигур также доступны как готовые в галерее **Вставить фигуру**. Штрих плавно превращается в ровную фигуру из **каталога на 112 фигур** (линии, стрелки, многоугольники 3–12 сторон, звёзды 4/5/6/8, сердце, полумесяц, капля, облако, спираль, кольцо, скобки, молния, фигуры Рёло, лемниската, кардиоида, суперэллипс, арбелос, пентаграмма/гексаграмма, проекции куба/цилиндра/конуса/пирамиды/тора, синусоидальный сегмент, фигура Лиссажу) с сохранением положения, размера и направления. Две базы фигур на выбор (`shape_bases/base_user_geometry.json` и `shape_bases/base_pro_invariant.json`), три режима мощности (`light` / `medium` / `ultra`) и три алгоритма (`geometric` / `vector_invariant` / `multi_candidate`) переключаются в рантайме в **Drawing → Stroke feel**. Конвейер использует фильтр Савицкого–Голея, ресемплинг с защитой углов, RDP-аппроксимацию, инвариантное к повороту/масштабу комплексное выравнивание Прюкруста, дескрипторы Фурье/радиальные/поворотные, штрафы за путаницу и историю штрихов; компактный popover разрешает неоднозначные кандидаты, эвристика защищает рукописный текст от ложного распознавания, а один Undo возвращает исходный контур. Быстрый отпуск сохраняет свободный штрих; продолжение движения после паузы продолжает рисование от руки; всё работает при любом масштабе, на обоих холстах и с обычной историей Undo/Redo.
 
 ### Настройки, локализация и диагностика
 
 - **11 страниц настроек:** Overview, General, Language, Overlay, Drawing, Mouse & Touchpad, Hotkeys, Appearance, Performance, Export, Advanced.
 - **Command Palette (`Ctrl+K`):** 74 команд — переходы по разделам, действия, инструменты, режимы мыши, языки; нечёткий поиск, история, управление `↑`/`↓`/`Enter`/`Esc`.
 - **Мастер первого запуска** (4 шага, пропускаемый): язык → режим активации и запись клавиши → автозапуск → шпаргалка и кнопка «Начать рисование». Повторно открывается через `General → Setup wizard` или `--wizard`.
-- **Локализация на 13 языков:** English (`en`), Հայերեն (`hy`), Русский (`ru`), Deutsch (`de`), Français (`fr`), Español (`es`), Italiano (`it`), Português (`pt`), Polski (`pl`), Türkçe (`tr`), 简体中文 (`zh-CN`), 日本語 (`ja`), 한국어 (`ko`). **885 ключей** в каждом языке; переключение без перезапуска, меню трея пересобирается, системный язык определяется через `GetUserDefaultUILanguage`. Подробности — [docs/LOCALIZATION.md](docs/LOCALIZATION.md).
+- **Локализация на 13 языков:** English (`en`), Հայերեն (`hy`), Русский (`ru`), Deutsch (`de`), Français (`fr`), Español (`es`), Italiano (`it`), Português (`pt`), Polski (`pl`), Türkçe (`tr`), 简体中文 (`zh-CN`), 日本語 (`ja`), 한국어 (`ko`). **896 ключей** в каждом языке; переключение без перезапуска, меню трея пересобирается, системный язык определяется через `GetUserDefaultUILanguage`. Подробности — [docs/LOCALIZATION.md](docs/LOCALIZATION.md).
 - **Сессии `.luma`:** сохранение/загрузка/удаление обоих холстов (desktop + panel), аварийное автосохранение и баннер **Session recovery** после сбоя.
 - **Text-to-Shape DSL:** `rect`, `circle`, `ellipse`, `line`, `arrow`, `triangle`, `polygon`, `roundrect` с цветом/толщиной/заливкой; ошибки с номером строки; вся партия — один шаг Undo.
 - **Цвета:** до 20 недавних цветов, копирование HEX / RGB / HSL.
@@ -173,7 +174,8 @@ luma-overlay.exe [options]
 
 ## Ограничения и честные оговорки
 
-- **Не реализовано (без заглушек):** лупа (Magnifier), слои, Drawing Presets 1–9, Session Recording/видео, Custom Brushes/Textures, Floating Panel Presets, Presentation Mode, Drawing Templates, Profiles, Auto-Update, распознавание фигур от руки, Smart Snapping, жесты тачпада 3–4 пальцами, Export Pipeline v2 (WebP, DPI-теги, шаблоны имён, дата-подпапки), IME-композиция ввода текста.
+- **Не реализовано (без заглушек):** лупа (Magnifier), слои, Drawing Presets 1–9, Session Recording/видео, Custom Brushes/Textures, Floating Panel Presets, Presentation Mode, Drawing Templates, Profiles, Auto-Update, Smart Snapping, жесты тачпада 3–4 пальцами, Export Pipeline v2 (WebP, DPI-теги, шаблоны имён, дата-подпапки), IME-композиция ввода текста.
+- **Smart Shape Recognition** распознаёт фигуры из каталога на 112 фигур одиночным штрихом; рисунки в несколько штрихов, произвольные кривые, рукописный текст, подписи и галочки по замыслу остаются свободным рисованием (`multi_candidate` может помечать частичные совпадения, а эвристика плотности защищает текст/подписи). Агрессивное распознавание сильно искажённых набросков в режиме `ultra` является best-effort и может предложить 2–3 альтернативы в popover.
 - **Подпись кода:** локально сертификат не используется; release-workflow требует секреты подписи и падает без них (fail-closed). Без подписи SmartScreen может предупреждать при запуске.
 - **Частично оптимизировано:** на dirty-кадрах возможен полный проход swizzle RGBA→BGRA (tiny-skia pixmap сохранён); слой объектов пересобирается целиком при изменении динамики; параллельный рендер мониторов не включён без профилирования; история использует ленивые снимки без per-object COW.
 - **Оборудование:** автоматические тесты покрывают несколько мониторов, смешанный DPI, планшет, сон/пробуждение и high-refresh логикой, но ручная проверка на физическом оборудовании (Windows 10 VM, CPU без AVX2, 4 ГБ RAM, HDD, интегрированная графика, 120–240 Гц, мультимонитор, планшет, RDP) остаётся обязательной перед публичным релизом — см. [docs/HARDWARE_MATRIX.md](docs/HARDWARE_MATRIX.md).
@@ -212,7 +214,7 @@ luma-overlay.exe [options]
 │                             пересобирается scripts/build-distribution.ps1
 ├─ ui/                        окно настроек: HTML/CSS/JS без сборщика, шрифты Unbounded + Golos Text (OFL)
 │  └─ tests/                  Node-тесты UI и i18n
-├─ locales/                   13 JSON-локалей (885 ключей каждая)
+├─ locales/                   13 JSON-локалей (896 ключей каждая)
 ├─ scripts/                   сборка, E2E/аудиты, i18n, SBOM, notices, бенчмарки, подпись
 ├─ benchmarks/baseline.json   baseline для CI-гейта регрессий (20 %)
 ├─ docs/                      ARCHITECTURE, TESTING, CHANGELOG, MIGRATION, LOCALIZATION,
@@ -262,9 +264,9 @@ powershell -File scripts\test-setup-gui.ps1
 
 ## Тестирование
 
-- **Rust (`luma-overlay`):** 455 тестов проходят, 1 длинный soak помечен `ignored` — модульные тесты (рендер/кэш/dirty-rect/spatial/память/perf/таблет/хоткеи/настройки/сессии/i18n и др.), интеграционные `contracts` (4), `flows` (46), `backdrop` (6), `golden` (1), `property` (7), `short soak` (1), `tablet` (9).
+- **Rust (`luma-overlay`):** 488 тестов проходят, 1 длинный soak помечен `ignored` — модульные тесты (рендер/кэш/dirty-rect/spatial/память/perf/таблет/хоткеи/настройки/сессии/i18n, распознавание 112 фигур по матрице power × algo × base и др.), интеграционные `contracts` (4), `flows` (51), `backdrop` (6), `golden` (1), `property` (7), `short soak` (1), `tablet` (10).
 - **setup-tools:** 24 теста по умолчанию + 24 с фичами `test-hooks`; E2E-сценарии в песочнице (`scripts/test-setup-tools.cjs`) и GUI-сценарии (`scripts/test-setup-gui.ps1`).
-- **JS/UI:** 52 Node-теста (`node --test "ui/tests/*.test.cjs"`), синтаксис `ui/app.js`, i18n-аудит (885 ключей × 13 языков, плейсхолдеры, HTML-теги, серверные шаблоны) — PASS.
+- **JS/UI:** 52 Node-теста (`node --test "ui/tests/*.test.cjs"`), синтаксис `ui/app.js`, i18n-аудит (896 ключей × 13 языков, плейсхолдеры, HTML-теги, серверные шаблоны) — PASS.
 - **Бенчмарки:** `scripts/bench-check.cjs` сверяет 10 метрик с `benchmarks/baseline.json` и падает при регрессии > 20 %; на референсном ПК dirty swizzle 1080p ≈ 16.7 µs против 810.9 µs полного, cache-hit кадра с 240 объектами ≈ 112.8 µs против 11.45 ms полной сцены, экспорт PNG ≈ 34 ms / JPEG ≈ 82 ms.
 - **E2E и ресурсы:** `scripts/e2e-smoke.cjs` (реальный WebView2: 11 страниц, палитра, мастер, экспорт, сессии, хоткеи, i18n, CSP, soak) — PASS; `scripts/measure-handles.cjs` — рост GDI/USER-хэндлов в пределах порога, закрытие в трей освобождает WebView2.
 - **CI:** [`.github/workflows/ci.yml`](.github/workflows/ci.yml) запускает fmt, clippy, Rust-тесты, бенчмарки, soak, JS-тесты, i18n, cargo-deny/audit, сборку Tauri NSIS, setup-tools E2E/GUI, E2E smoke, портативный `--selfcheck`, SBOM и проверку артефактов.

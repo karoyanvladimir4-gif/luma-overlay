@@ -883,5 +883,16 @@
   "Balances animation smoothness against CPU, GPU and battery use while the overlay is active. Changes apply immediately.": "Équilibre la fluidité de l’animation et l’utilisation du processeur, du GPU et de la batterie lorsque la superposition est active. Les modifications s’appliquent immédiatement.",
   "Energy saver": "Économie d’énergie",
   "Balanced": "Équilibré",
-  "Maximum performance": "Performances maximales"
+  "Maximum performance": "Performances maximales",
+  "Shape recognition base": "Base de reconnaissance",
+  "Correction power": "Puissance de correction",
+  "Recognition algorithm": "Algorithme de reconnaissance",
+  "User / Geometric": "Utilisateur / Géométrique",
+  "Engineering / Invariant": "Ingénierie / Invariant",
+  "Power light": "Léger",
+  "Power medium": "Moyen",
+  "Power ultra": "Extrême",
+  "Algorithm geometric": "Géométrique",
+  "Algorithm vector invariant": "Invariant vectoriel",
+  "Algorithm multi candidate": "Multi-candidats"
 }

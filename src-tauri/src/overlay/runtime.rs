@@ -5064,9 +5064,10 @@ impl OverlayRuntime {
             if self.engine.has_animation(now) {
                 consider(now + 1000.0 / self.effective_target_fps());
             }
-            // Auto-shape recognition needs ticks while the pointer is held
-            // still on a live stroke preview.
-            if self.engine.has_preview()
+            // Smart shape recognition needs ticks while the pointer is held
+            // still on a live freehand stroke and while the stroke → shape
+            // morph animation is running (not after the preview is final).
+            if self.engine.wants_auto_shape_tick()
                 && self.engine.params.auto_shape_enabled
                 && self.engine.params.auto_shape_hold_ms > 0
             {

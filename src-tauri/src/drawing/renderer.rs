@@ -57,7 +57,26 @@ pub struct SelectionVisual {
     pub eraser_ring: Option<(Point, f32)>,
     /// Text caret: top-left + height in canvas coords.
     pub caret: Option<(Point, f32)>,
+    /// Ambiguity popover shown after a hold recognition (canvas anchor).
+    pub choice: Option<ChoiceVisual>,
+    /// Canvas-space bounds of the popover (for dirty-rect calculation).
+    pub choice_bounds: Option<Rect>,
 }
+
+/// Compact ambiguity chooser drawn in screen pixels at `anchor`.
+#[derive(Clone, Debug, Default)]
+pub struct ChoiceVisual {
+    pub anchor: Point,
+    pub items: Vec<String>,
+    pub selected: usize,
+}
+
+pub const CHOICE_ITEM_H: f32 = 28.0;
+pub const CHOICE_PAD: f32 = 6.0;
+pub const CHOICE_GAP: f32 = 5.0;
+pub const CHOICE_FONT_PX: f32 = 12.5;
+pub const CHOICE_TEXT_PAD: f32 = 24.0;
+pub const CHOICE_MIN_W: f32 = 58.0;
 
 pub fn solid_paint(rgb: [u8; 3], alpha: f32) -> Paint<'static> {
     let mut p = Paint::default();
@@ -1055,6 +1074,9 @@ fn shape_outline_path(data: &ShapeData) -> Option<Path> {
         ShapeGeometry::Rect(r) | ShapeGeometry::Ellipse(r) | ShapeGeometry::Triangle(r) => {
             match &data.kind {
                 ShapeKind::RoundedRectangle => rounded_rect_path(*r, data.corner_radius),
+                ShapeKind::Rectangle if data.corner_radius > 0.0 => {
+                    rounded_rect_path(*r, data.corner_radius)
+                }
                 ShapeKind::Ellipse | ShapeKind::Circle => PathBuilder::from_oval(r.to_skia()?),
                 ShapeKind::Triangle => polygon_path(&triangle_vertices(*r), true),
                 _ => r.to_skia().map(PathBuilder::from_rect),
@@ -1072,7 +1094,7 @@ fn shape_outline_path(data: &ShapeData) -> Option<Path> {
             &polygon_vertices(*center, *radius, *sides, *angle_deg),
             true,
         ),
-        ShapeGeometry::Freeform(pts) => polygon_path(pts, pts.len() >= 3),
+        ShapeGeometry::Freeform(pts) => polygon_path(pts, pts.len() >= 3 && data.kind.is_closed()),
         ShapeGeometry::Line { .. } => None,
     }
 }
@@ -2363,6 +2385,101 @@ pub fn render_selection_ui(
         let h = (height_canvas * ctx.scale).max(6.0);
         if let Some(rect) = tiny_skia::Rect::from_xywh(p.x - 1.0, p.y, 2.2, h) {
             pixmap.fill_rect(rect, &solid_paint(accent, 1.0), Transform::identity(), None);
+        }
+    }
+
+    // Ambiguity popover: compact row of candidate pills under the shape.
+    if let Some(choice) = &ui.choice {
+        let anchor = map_to_px(ctx, choice.anchor);
+        let widths: Vec<f32> = choice
+            .items
+            .iter()
+            .map(|label| {
+                (ctx.fonts
+                    .line_width(label, "Segoe UI", CHOICE_FONT_PX, true)
+                    + CHOICE_TEXT_PAD)
+                    .max(CHOICE_MIN_W)
+                    .ceil()
+            })
+            .collect();
+        let total_w: f32 =
+            widths.iter().sum::<f32>() + CHOICE_GAP * widths.len().saturating_sub(1) as f32;
+        let panel_w = total_w + CHOICE_PAD * 2.0;
+        let panel_h = CHOICE_ITEM_H + CHOICE_PAD * 2.0;
+        let px = anchor.x.round();
+        let py = anchor.y.round();
+        fill_round_rect_px(
+            pixmap,
+            px,
+            py,
+            panel_w,
+            panel_h,
+            10.0,
+            &solid_paint([24, 24, 28], 0.94),
+        );
+        stroke_round_rect_px(
+            pixmap,
+            px + 0.5,
+            py + 0.5,
+            panel_w - 1.0,
+            panel_h - 1.0,
+            9.5,
+            1.0,
+            &solid_paint([255, 255, 255], 0.18),
+        );
+        let mut cursor_x = px + CHOICE_PAD;
+        for (i, label) in choice.items.iter().enumerate() {
+            let w = widths[i];
+            let selected = i == choice.selected;
+            let rx = cursor_x;
+            let ry = py + CHOICE_PAD;
+            if selected {
+                fill_round_rect_px(
+                    pixmap,
+                    rx,
+                    ry,
+                    w,
+                    CHOICE_ITEM_H,
+                    7.0,
+                    &solid_paint(accent, 1.0),
+                );
+            } else {
+                fill_round_rect_px(
+                    pixmap,
+                    rx,
+                    ry,
+                    w,
+                    CHOICE_ITEM_H,
+                    7.0,
+                    &solid_paint([255, 255, 255], 0.08),
+                );
+            }
+            let lw = w.ceil() as u32;
+            let lh = CHOICE_ITEM_H.ceil() as u32;
+            if lw > 4 && lw < 600 {
+                if let Some(mut pill) = Pixmap::new(lw, lh) {
+                    let ink = if selected {
+                        [24, 24, 28]
+                    } else {
+                        [245, 247, 250]
+                    };
+                    ctx.fonts.draw_text(
+                        &mut pill,
+                        label,
+                        "Segoe UI",
+                        CHOICE_FONT_PX,
+                        true,
+                        TextAlign::Center,
+                        ink,
+                        1.0,
+                        CHOICE_TEXT_PAD * 0.5,
+                        4.0,
+                        None,
+                    );
+                    draw_layer_px(pixmap, &pill, rx.round() as i32, ry.round() as i32, 1.0);
+                }
+            }
+            cursor_x += w + CHOICE_GAP;
         }
     }
 }
