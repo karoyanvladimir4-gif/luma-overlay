@@ -3622,6 +3622,7 @@ Options: #RGB/#RRGGBB colour, w=width, fill, r=corner radius</pre>
     return (S.boot && S.boot.diagnostics && S.boot.diagnostics.version) || "";
   }
   const WHATS_NEW_KEYS = [
+    "Freeform shape: click corners or hold and drag to sketch a smooth outline; switching tools keeps the draft, and in Select mode you can drag, add or remove corners.",
     "Insert images from a file or from the clipboard; move, resize, rotate and undo them like any other object.",
     "Jump to any point in the canvas history from Overview → History.",
     "Burn an optional watermark with {date}, {time} and {datetime} tokens into exports, and copy screenshots to the clipboard.",

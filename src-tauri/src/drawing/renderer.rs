@@ -61,6 +61,17 @@ pub struct SelectionVisual {
     pub choice: Option<ChoiceVisual>,
     /// Canvas-space bounds of the popover (for dirty-rect calculation).
     pub choice_bounds: Option<Rect>,
+    /// Editable corner handles of a selected freeform shape or the vertices
+    /// of a freeform outline being drawn.
+    pub vertices: Vec<VertexVisual>,
+}
+
+/// One draggable vertex handle drawn in output-pixel space.
+#[derive(Clone, Copy, Debug)]
+pub struct VertexVisual {
+    pub position: Point,
+    /// Hovered, dragged, or highlighted as the click-to-close target.
+    pub active: bool,
 }
 
 /// Compact ambiguity chooser drawn in screen pixels at `anchor`.
@@ -2339,6 +2350,56 @@ pub fn render_selection_ui(
         );
     }
 
+    // Freeform vertex handles: round dots drawn above the resize squares so
+    // their hit priority (vertices win over box handles) is visible.
+    for v in &ui.vertices {
+        let q = map_to_px(ctx, v.position);
+        let r = if v.active { 5.2 } else { 3.6 };
+        if v.active {
+            if let Some(halo) = circle_path_px(q.x, q.y, r + 5.0) {
+                pixmap.fill_path(
+                    &halo,
+                    &solid_paint(accent, 0.22),
+                    tiny_skia::FillRule::Winding,
+                    Transform::identity(),
+                    None,
+                );
+            }
+        }
+        if let Some(halo) = circle_path_px(q.x, q.y, r + 1.35) {
+            pixmap.fill_path(
+                &halo,
+                &solid_paint([0, 0, 0], 0.30),
+                tiny_skia::FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
+        }
+        if let Some(dot) = circle_path_px(q.x, q.y, r) {
+            pixmap.fill_path(
+                &dot,
+                &solid_paint([255, 255, 255], 0.98),
+                tiny_skia::FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
+            let ring = Stroke {
+                width: if v.active { 2.1 } else { 1.5 },
+                line_cap: LineCap::Round,
+                line_join: LineJoin::Round,
+                miter_limit: 4.0,
+                dash: None,
+            };
+            pixmap.stroke_path(
+                &dot,
+                &solid_paint(accent, 1.0),
+                &ring,
+                Transform::identity(),
+                None,
+            );
+        }
+    }
+
     // Marquee rectangle.
     if let Some(m) = ui.marquee {
         let p0 = map_to_px(ctx, Point::new(m.x, m.y));
@@ -3120,6 +3181,10 @@ mod tests {
             rotate_anchor: Some(Point::new(80.0, 40.0)),
             rotate_handle: Some(Point::new(80.0, 14.0)),
             marquee: Some(Rect::from_xywh(150.0, 120.0, 30.0, 40.0)),
+            vertices: vec![VertexVisual {
+                position: Point::new(80.0, 70.0),
+                active: false,
+            }],
             ..Default::default()
         };
         let mut pm = Pixmap::new(200, 200).unwrap();
@@ -3133,6 +3198,9 @@ mod tests {
         // Handle centre should be opaque white-ish.
         let idx = ((40 * 200 + 40) * 4) as usize;
         assert!(data[idx + 3] > 200);
+        // Freeform vertex handle centre is painted too.
+        let vidx = ((70 * 200 + 80) * 4) as usize;
+        assert!(data[vidx + 3] > 200);
     }
 }
 

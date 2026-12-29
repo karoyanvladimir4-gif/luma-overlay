@@ -129,8 +129,8 @@ Veil — пиксели с альфой 1/255: визуально невидим
 - **Холсты**: `Canvas { objects, selected, history, view, clipboard? }` для `CanvasKind::Desktop` и `CanvasKind::Panel`. У каждого своя история и свой вид (zoom/offset). Буфер обмена общий (`clipboard: Vec<Object>`).
 - **Объекты** (`objects.rs`): `Stroke`, `Shape`, `Text`, `StickyNote`, `NumberedMarker`, `LaserTrail` (временный), `Freeform`, `Spotlight`, `Ruler`. У всех — id, геометрия/точки, цвет, толщина, непрозрачность, поворот, стиль; hit-testing и AABB с учётом поворота.
 - **Координаты**: точки входа приходят в физических пикселях экрана; `screen_to_canvas` учитывает zoom/pan и origin холста (панель). Рендер преобразует canvas → пиксели поверхности и наоборот, поэтому рисование при зуме/панораме корректно (проверено интеграционным тестом `zoomed_drawing_maps_screen_coordinates_to_canvas_and_renders_transformed`).
-- **Жесты** (`enum Gesture`): `Freehand`, `Shape`, `Move`, `Resize`, `Rotate`, `Marquee`, `Pan`, `Erase`, `Sticky`, `Spotlight`, `Ruler`, `Freeform`, `Screenshot`. Каждый знает, как обновляться в `pointer_move` и завершаться в `pointer_up`/`pointer_cancel`.
-- **Выделение**: клик/рамка, маркеры изменения размера (8) и поворота; `cursor_at` подсказывает курсор; во время перетаскивания вызывается `pointer_cancel` при деактивации/смене режима.
+- **Жесты** (`enum Gesture`): `Freehand`, `Shape`, `Move`, `Resize`, `Rotate`, `Marquee`, `Pan`, `Erase`, `Sticky`, `Spotlight`, `Ruler`, `Freeform`, `Vertex`, `Screenshot`. Каждый знает, как обновляться в `pointer_move` и завершаться в `pointer_up`/`pointer_cancel`. `Freeform` поддерживает клики по углам и drag-скетч (с упрощением RDP), а `Vertex` перетаскивает отдельный угол выбранной freeform-фигуры (поворот запекается в вершины на время жеста, чтобы остальные углы не смещались); валидный черновик коммитится при смене инструмента/деактивации.
+- **Выделение**: клик/рамка, маркеры изменения размера (у freeform — 4 серединных, чтобы не перекрывать углы) и поворота; у выбранной freeform-фигуры — круглые маркеры углов (перетаскивание, двойной клик по ребру добавляет угол, Alt+клик удаляет); `cursor_at` подсказывает курсор; во время перетаскивания вызывается `pointer_cancel` при деактивации/смене режима.
 - **Текст и стикеры**: `TextEdit { canvas, target: NewText | Existing(id) | Sticky { id }, before_scene, original, caret }`; `text_input_char`, `text_input_key` (Backspace, Delete, стрелки, Home/End, Enter, Esc, Tab-commit). Пустой новый текст отбрасывается; коммит записывает историю; `finish_text_edit` вызывается при смене инструмента, клике мимо, деактивации и Undo/Redo. Стикеры при вводе растут (`auto_growth`).
 - **История**: снимки `Vec<Object>` (snapshot) до/после жеста; `history.record(before)`; лимит из `performance.max_undo_steps` (по умолчанию 60) на каждый холст; `undo()`/`redo()` меняют местами снимки и очищают выделение.
 - **События движка** (`EngineEvent`): `DocumentChanged { canvas }`, `ViewChanged { canvas }`, `ParamsChanged(ToolParams)`, `TextEditingChanged(bool)`, `Toast(String)`, `ScreenshotCaptured(ScreenshotResult)`. Runtime транслирует их в перерисовку, обновление состояния и параметров инструмента (в том числе изменённых с панели инструментов), снимки экспорта, скриншоты и события UI.
@@ -388,7 +388,7 @@ Veil — пиксели с альфой 1/255: визуально невидим
 ### 17.6. UI Draft Light и локализация
 
 - Новый визуальный мир Draft Light (`DESIGN.md`): минеральный холст, фарфоровые листы, хвойная боковая панель и hero, лаймовые регистрационные метки, self-hosted шрифты Unbounded и Golos Text (SIL OFL 1.1, `ui/fonts/`). Все 11 страниц, мастер, Command Palette, модальные окна и тосты переведены на новую систему; светлая/тёмная/system/custom темы, WCAG-контраст акцента и reduced-motion.
-- Каталог локалей вырос до **933 ключей** в каждом из 13 языков; добавлены переводы серверных сообщений Rust и шаблонов `BACKEND_PATTERNS`, проверка `scripts/audit-i18n.cjs` (паритет ключей/плейсхолдеров/HTML-тегов, отсутствие битых символов) выполняется в CI.
+- Каталог локалей вырос до **969 ключей** в каждом из 13 языков; добавлены переводы серверных сообщений Rust и шаблонов `BACKEND_PATTERNS`, проверка `scripts/audit-i18n.cjs` (паритет ключей/плейсхолдеров/HTML-тегов, отсутствие битых символов) выполняется в CI.
 
 ### 17.7. Тесты, бенчмарки и CI
 
@@ -435,3 +435,19 @@ Veil — пиксели с альфой 1/255: визуально невидим
 - `SelectionAction::BringForward/SendBackward` — пошаговое перемещение по z-порядку (bubble-проход, сохраняющий относительный порядок мультивыделения).
 - UI: кнопки «Image from file…» / «Paste image» / «History…» / «Bring forward» / «Send backward» в Overview, поля водяного знака и «Screenshot to clipboard» в Export, окно «Что нового в {version}» после обновления (повторно — `Advanced → What's new`), 92 команды палитры, 968 ключей × 13 языков.
 - Тесты: `drawing::images` (roundtrip, лимиты, нормализация JPEG, кэш), `export` (водяной знак, BMP, pHYs, шаблоны, даты), `session` (валидация/санитизация картинок), `flows` (вставка/рендер/Undo картинок, history_jump, пресеты, Bring forward/Send backward), `settings` (пресеты, водяной знак). Итого 509 проходящих Rust-тестов + 52 Node UI-теста.
+
+
+## 19. Изменения 1.2.3
+
+### 19.1. Универсальный Freeform
+
+- **Режимы рисования.** `FreeformG` хранит `pressed`/`press_pos`/`fresh`/`dragging`/`dragged`/`drag_base`/`smoother`/`smoothing`/`min_sample_dist`. Короткое нажатие добавляет угол; движение дальше порога `FREEFORM_DRAG_THRESHOLD_PX = 5` px переводит жест в drag-скетч: `StrokeSmoother` сглаживает сэмплы (≤ `FREEFORM_MAX_DRAG_SAMPLES = 2048`), превью строится `freeform_preview_object`, а при отпускании контур упрощается итеративным RDP (`simplify_freeform_outline`, ≤ 96 углов) и коммитится. Клик по первой точке в радиусе `FREEFORM_CLOSE_SNAP_PX = 11` px или двойной клик замыкает фигуру; правая кнопка отменяет черновик.
+- **Сохранение черновика.** `finish_gesture_gracefully` для `Gesture::Freeform` вызывает `flush_freeform_drag` + `commit_freeform`; `on_tool_changed` больше не отменяет freeform. `commit_freeform` фиксирует стиль (цвет/толщину/прозрачность/заливку), проверяет лимиты объектов/точек и пишет `DocumentChanged`.
+- **Клавиатурные команды движка.** `Engine::key_command`: Enter завершает, Esc отменяет (очищает превью), Backspace удаляет последний угол.
+
+### 19.2. Редактирование углов
+
+- **Гест `Gesture::Vertex`.** При перетаскивании угла (`freeform_vertex_index_at`, радиус `FREEFORM_VERTEX_HIT_PX = 9` px) поворот объекта запекается в вершины (`bake_freeform_rotation`), чтобы локальные координаты совпадали с мировыми; `move_freeform_vertex` обновляет одну вершину, объект исключается из кэша слоя через `begin_transform_layer` и рендерится динамическим оверлеем, история пишется лениво при первом изменении.
+- **Добавление/удаление.** Двойной клик по ребру (`insert_freeform_vertex_on_edge`, проекция на ближайший сегмент, не ближе `min_vertex_dist` к существующим углам, лимит `MAX_FREEFORM_POINTS`) добавляет угол; Alt+клик по углу (`delete_freeform_vertex`, минимум 3 угла) удаляет. Оба действия — один шаг Undo.
+- **Визуализация.** `SelectionVisual::vertices: Vec<VertexVisual { position, active }>` рисует круглые маркеры в пиксельном пространстве поверх маркеров рамки; для freeform `resize_handle_points` скрывает угловые маркеры рамки. Dirty-rect выделения учитывает вершины; активная вершина подсвечивается при наведении/перетаскивании. В процессе рисования `build_selection_visual` показывает углы черновика и подсвечивает первую точку при замыкании.
+- **Тесты.** `tests/flows.rs`: drag-скетч и упрощение, сохранение черновика при смене инструмента, замыкание по первой точке и управление клавишами, перемещение/добавление/удаление углов, редактирование углов повёрнутой фигуры с сохранением остальных углов. Всего 514 Rust-тестов; локализация — 969 ключей × 13 языков.

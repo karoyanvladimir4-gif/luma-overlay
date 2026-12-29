@@ -588,6 +588,327 @@ fn freeform_shape_collects_clicks_and_closes_with_enter_or_double_click() {
 }
 
 #[test]
+fn freeform_drag_sketch_commits_immediately_and_simplifies() {
+    let mut e = make_engine_with(|s| {
+        s.drawing.tool = ToolKind::Freeform;
+        s.drawing.fill_enabled = true;
+        s.drawing.fill_color = "#112233".into();
+    });
+    let path = [
+        (100.0, 100.0),
+        (170.0, 90.0),
+        (220.0, 140.0),
+        (205.0, 210.0),
+        (140.0, 225.0),
+        (90.0, 180.0),
+        (98.0, 120.0),
+    ];
+    e.pointer_down(
+        PointerButton::Left,
+        Point::new(path[0].0, path[0].1),
+        mods(),
+        0.0,
+        &NoScreen,
+    );
+    for (i, p) in path.iter().enumerate().skip(1) {
+        e.pointer_move(Point::new(p.0, p.1), mods(), i as f64 * 16.0);
+    }
+    let last = Point::new(path[path.len() - 1].0, path[path.len() - 1].1);
+    let ev = e.pointer_up(PointerButton::Left, last, mods(), 200.0, &NoScreen);
+    assert!(has_event(&ev, |x| matches!(
+        x,
+        EngineEvent::DocumentChanged {
+            canvas: CanvasKind::Desktop
+        }
+    )));
+    assert!(!e.has_preview());
+    assert_eq!(e.desktop.objects.len(), 1);
+    match &e.desktop.objects[0].geometry {
+        ObjectGeometry::Shape(s) => {
+            assert_eq!(s.kind, ShapeKind::Freeform);
+            assert_eq!(s.fill, Some([0x11, 0x22, 0x33]));
+            if let ShapeGeometry::Freeform(pts) = &s.geometry {
+                assert!(pts.len() >= 3, "drag shape keeps corners: {}", pts.len());
+                assert!(pts.len() <= 96, "drag outline is simplified: {}", pts.len());
+            } else {
+                panic!();
+            }
+        }
+        _ => panic!(),
+    }
+}
+
+#[test]
+fn freeform_switching_tools_commits_valid_draft_shape() {
+    let mut e = make_engine(ToolKind::Freeform);
+    for (i, p) in [(100.0, 100.0), (200.0, 110.0), (150.0, 210.0)]
+        .iter()
+        .enumerate()
+    {
+        click(&mut e, Point::new(p.0, p.1), i as f64 * 500.0);
+    }
+    assert_eq!(e.desktop.objects.len(), 0);
+    let ev = e.set_tool(ToolKind::Rectangle);
+    assert!(has_event(&ev, |x| matches!(
+        x,
+        EngineEvent::DocumentChanged {
+            canvas: CanvasKind::Desktop
+        }
+    )));
+    assert_eq!(e.desktop.objects.len(), 1);
+    assert!(!e.has_preview());
+    match &e.desktop.objects[0].geometry {
+        ObjectGeometry::Shape(s) => {
+            assert_eq!(s.kind, ShapeKind::Freeform);
+            if let ShapeGeometry::Freeform(pts) = &s.geometry {
+                assert_eq!(pts.len(), 3);
+            } else {
+                panic!();
+            }
+        }
+        _ => panic!(),
+    }
+
+    // Incomplete drafts (< 3 corners) are still dropped cleanly on switch.
+    let mut e = make_engine(ToolKind::Freeform);
+    click(&mut e, Point::new(10.0, 10.0), 0.0);
+    click(&mut e, Point::new(60.0, 20.0), 500.0);
+    let ev = e.set_tool(ToolKind::Pen);
+    assert!(!has_event(&ev, |x| matches!(
+        x,
+        EngineEvent::DocumentChanged { .. }
+    )));
+    assert_eq!(e.desktop.objects.len(), 0);
+    assert!(!e.has_preview());
+}
+
+#[test]
+fn freeform_click_first_corner_closes_and_keys_control_draft() {
+    let mut e = make_engine(ToolKind::Freeform);
+    for (i, p) in [(100.0, 100.0), (200.0, 110.0), (150.0, 210.0)]
+        .iter()
+        .enumerate()
+    {
+        click(&mut e, Point::new(p.0, p.1), i as f64 * 500.0);
+    }
+    // Clicking near the first corner closes the shape without duplicating it.
+    click(&mut e, Point::new(104.0, 103.0), 2000.0);
+    assert_eq!(e.desktop.objects.len(), 1);
+    assert!(!e.has_preview());
+    match &e.desktop.objects[0].geometry {
+        ObjectGeometry::Shape(s) => {
+            if let ShapeGeometry::Freeform(pts) = &s.geometry {
+                assert_eq!(pts.len(), 3);
+            } else {
+                panic!();
+            }
+        }
+        _ => panic!(),
+    }
+
+    // Esc cancels a valid in-progress draft instead of committing it.
+    let mut e = make_engine(ToolKind::Freeform);
+    for (i, p) in [(10.0, 10.0), (120.0, 20.0), (80.0, 130.0)]
+        .iter()
+        .enumerate()
+    {
+        click(&mut e, Point::new(p.0, p.1), i as f64 * 500.0);
+    }
+    e.key_command(0x1B);
+    assert_eq!(e.desktop.objects.len(), 0);
+    assert!(!e.has_preview());
+
+    // Backspace removes the last corner; Enter commits the remaining ones.
+    let mut e = make_engine(ToolKind::Freeform);
+    for (i, p) in [(10.0, 10.0), (120.0, 20.0), (150.0, 120.0), (40.0, 140.0)]
+        .iter()
+        .enumerate()
+    {
+        click(&mut e, Point::new(p.0, p.1), i as f64 * 500.0);
+    }
+    e.key_command(0x08);
+    e.key_command(0x0D);
+    assert_eq!(e.desktop.objects.len(), 1);
+    match &e.desktop.objects[0].geometry {
+        ObjectGeometry::Shape(s) => {
+            if let ShapeGeometry::Freeform(pts) = &s.geometry {
+                assert_eq!(pts.len(), 3);
+            } else {
+                panic!();
+            }
+        }
+        _ => panic!(),
+    }
+}
+
+fn make_filled_freeform() -> Engine {
+    let mut e = make_engine_with(|s| {
+        s.drawing.tool = ToolKind::Freeform;
+        s.drawing.fill_enabled = true;
+        s.drawing.fill_color = "#3366FF".into();
+    });
+    for (i, p) in [
+        (100.0, 100.0),
+        (200.0, 100.0),
+        (200.0, 200.0),
+        (100.0, 200.0),
+    ]
+    .iter()
+    .enumerate()
+    {
+        click(&mut e, Point::new(p.0, p.1), i as f64 * 500.0);
+    }
+    e.key_command(0x0D);
+    assert_eq!(e.desktop.objects.len(), 1);
+    e.set_tool(ToolKind::Select);
+    e
+}
+
+fn freeform_points(obj: &Object) -> &[Point] {
+    match &obj.geometry {
+        ObjectGeometry::Shape(s) if s.kind == ShapeKind::Freeform => match &s.geometry {
+            ShapeGeometry::Freeform(pts) => pts,
+            _ => panic!("expected freeform geometry"),
+        },
+        _ => panic!("expected freeform shape"),
+    }
+}
+
+#[test]
+fn freeform_corners_can_be_moved_added_and_removed() {
+    let mut e = make_filled_freeform();
+    let id = e.desktop.objects[0].id;
+    click_at(&mut e, Point::new(150.0, 150.0), 5000.0);
+    assert_eq!(e.desktop.selected, vec![id]);
+    assert_eq!(e.cursor_at(Point::new(100.0, 100.0)), CursorHint::Move);
+
+    // Drag the first corner; the others stay put and undo restores it.
+    drag(
+        &mut e,
+        Point::new(100.0, 100.0),
+        Point::new(60.0, 80.0),
+        5,
+        6000.0,
+    );
+    {
+        let pts = freeform_points(&e.desktop.objects[0]);
+        assert_eq!(pts.len(), 4);
+        assert!(
+            (pts[0].x - 60.0).abs() < 0.05 && (pts[0].y - 80.0).abs() < 0.05,
+            "dragged corner {:?}",
+            pts[0]
+        );
+        assert!((pts[1].x - 200.0).abs() < 0.05 && (pts[1].y - 100.0).abs() < 0.05);
+        assert!((pts[2].x - 200.0).abs() < 0.05 && (pts[2].y - 200.0).abs() < 0.05);
+        assert!((pts[3].x - 100.0).abs() < 0.05 && (pts[3].y - 200.0).abs() < 0.05);
+    }
+    e.undo();
+    {
+        let pts = freeform_points(&e.desktop.objects[0]);
+        assert!(
+            (pts[0].x - 100.0).abs() < 0.05 && (pts[0].y - 100.0).abs() < 0.05,
+            "undo restores the corner {:?}",
+            pts[0]
+        );
+    }
+
+    // Re-select, then double-click an edge (away from box handles) to add one.
+    click_at(&mut e, Point::new(150.0, 150.0), 9000.0);
+    assert_eq!(e.desktop.selected, vec![id]);
+    let edge_point = Point::new(130.0, 100.0);
+    click(&mut e, edge_point, 10000.0);
+    click(&mut e, edge_point, 10100.0);
+    {
+        let pts = freeform_points(&e.desktop.objects[0]);
+        assert_eq!(pts.len(), 5, "double-click on edge adds a corner");
+        assert!(pts
+            .iter()
+            .any(|p| (p.x - 130.0).abs() < 0.2 && (p.y - 100.0).abs() < 0.2));
+    }
+
+    // Alt+click removes the inserted corner (never below three corners).
+    let alt = Mods {
+        alt: true,
+        ..Default::default()
+    };
+    let ev = e.pointer_down(PointerButton::Left, edge_point, alt, 10200.0, &NoScreen);
+    assert!(has_event(&ev, |x| matches!(
+        x,
+        EngineEvent::DocumentChanged { .. }
+    )));
+    let _ = e.pointer_up(PointerButton::Left, edge_point, alt, 10220.0, &NoScreen);
+    assert_eq!(freeform_points(&e.desktop.objects[0]).len(), 4);
+}
+
+#[test]
+fn freeform_rotated_corner_edit_keeps_other_corners_in_place() {
+    let mut e = make_filled_freeform();
+    let id = e.desktop.objects[0].id;
+    click_at(&mut e, Point::new(150.0, 150.0), 5000.0);
+    assert_eq!(e.desktop.selected, vec![id]);
+
+    // Rotate 90° using the rotate handle.
+    let b = e.desktop.objects[0].local_bounds();
+    let pivot = b.center();
+    let rot_handle = Point::new(b.x + b.w / 2.0, b.y - 28.0);
+    e.pointer_down(PointerButton::Left, rot_handle, mods(), 6000.0, &NoScreen);
+    e.pointer_move(Point::new(pivot.x + 120.0, pivot.y), mods(), 6020.0);
+    e.pointer_up(
+        PointerButton::Left,
+        Point::new(pivot.x + 120.0, pivot.y),
+        mods(),
+        6040.0,
+        &NoScreen,
+    );
+    assert!((e.desktop.objects[0].rotation - 90.0).abs() < 0.5);
+
+    let before_obj = e.desktop.objects[0].clone();
+    let before_world: Vec<Point> = freeform_points(&before_obj)
+        .iter()
+        .map(|p| before_obj.local_to_world(*p))
+        .collect();
+    let grabbable = before_world[0];
+    let target = Point::new(grabbable.x + 30.0, grabbable.y + 20.0);
+    assert_eq!(e.cursor_at(grabbable), CursorHint::Move);
+    drag(&mut e, grabbable, target, 4, 7000.0);
+
+    let after_obj = e.desktop.objects[0].clone();
+    let after_world: Vec<Point> = freeform_points(&after_obj)
+        .iter()
+        .map(|p| after_obj.local_to_world(*p))
+        .collect();
+    assert!(
+        (after_world[0].x - target.x).abs() < 0.5 && (after_world[0].y - target.y).abs() < 0.5,
+        "dragged corner {:?} should reach {target:?}",
+        after_world[0]
+    );
+    for j in 1..before_world.len() {
+        assert!(
+            (after_world[j].x - before_world[j].x).abs() < 0.2
+                && (after_world[j].y - before_world[j].y).abs() < 0.2,
+            "corner {j} moved: {:?} -> {:?}",
+            before_world[j],
+            after_world[j]
+        );
+    }
+
+    // Undo restores the rotated shape as it was before the corner drag.
+    e.undo();
+    assert!((e.desktop.objects[0].rotation - 90.0).abs() < 0.5);
+    let restored = e.desktop.objects[0].clone();
+    let restored_world: Vec<Point> = freeform_points(&restored)
+        .iter()
+        .map(|p| restored.local_to_world(*p))
+        .collect();
+    for (a, b) in restored_world.iter().zip(before_world.iter()) {
+        assert!(
+            (a.x - b.x).abs() < 0.2 && (a.y - b.y).abs() < 0.2,
+            "undo restores corners: {a:?} vs {b:?}"
+        );
+    }
+}
+
+#[test]
 fn shape_fill_uses_configured_fill_colour() {
     let mut e = make_engine_with(|s| {
         s.drawing.tool = ToolKind::Rectangle;

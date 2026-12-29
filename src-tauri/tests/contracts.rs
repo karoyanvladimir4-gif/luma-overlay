@@ -21,7 +21,7 @@ fn read_json(rel: &str) -> serde_json::Value {
 #[test]
 fn security_configuration_contract() {
     let conf = read_json("src-tauri/tauri.conf.json");
-    assert_eq!(conf["version"], "1.2.2", "version must stay 1.2.2");
+    assert_eq!(conf["version"], "1.2.3", "version must stay 1.2.3");
     let csp = conf["app"]["security"]["csp"]
         .as_str()
         .expect("CSP must be enabled (not null)");
@@ -152,7 +152,7 @@ fn supply_chain_and_tooling_files_exist() {
 
     let cargo = fs::read_to_string(root.join("src-tauri/Cargo.toml")).expect("Cargo.toml");
     assert!(cargo.contains("license = \"MIT\""));
-    assert!(cargo.contains("version = \"1.2.2\""));
+    assert!(cargo.contains("version = \"1.2.3\""));
     assert!(!cargo.contains("version = \"2.0.0\""));
     assert!(cargo.contains("name = \"core_bench\""));
 

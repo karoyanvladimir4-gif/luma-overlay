@@ -255,7 +255,15 @@ fn parse_signed_manifest(bytes: &[u8], origin_label: &str) -> Result<RemoteManif
     let text = std::str::from_utf8(bytes)
         .map_err(|_| OpError::new(format!("{origin_label} не является UTF-8 текстом")))?;
     let manifest: RemoteManifest = serde_json::from_str(text.trim_start_matches('\u{feff}'))
-        .map_err(|e| OpError::new(format!("Некорректный {origin_label}")).detail(e.to_string()))?;
+        .map_err(|e| {
+            let detail = e.to_string();
+            if detail.contains("missing field `signature`") {
+                OpError::new(format!("{origin_label} без подписи"))
+                    .detail("Манифест обновления не содержит Ed25519-подписи")
+            } else {
+                OpError::new(format!("Некорректный {origin_label}")).detail(detail)
+            }
+        })?;
     manifest
         .verify_signature()
         .map_err(|e| OpError::new("Манифест обновления не прошёл проверку подписи").detail(e))?;
@@ -1203,7 +1211,7 @@ mod tests {
         assert!(bad_sig.verify_signature().is_err());
 
         let mut tampered_version = m.clone();
-        tampered_version.version = "1.2.2".into();
+        tampered_version.version = "1.2.3".into();
         assert!(tampered_version.verify_signature().is_err());
 
         let mut tampered_url = m.clone();

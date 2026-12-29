@@ -7,7 +7,7 @@
  *   export preview/file -> language switch (ru/en) -> CSP/console checks.
  *
  * Usage: node scripts/e2e-smoke.cjs [path\\to\\luma-overlay.exe]
- * Default executable: dist/Luma-Overlay-1.2.2.exe
+ * Default executable: dist/Luma-Overlay-1.2.3.exe
  */
 "use strict";
 const fs = require("node:fs");

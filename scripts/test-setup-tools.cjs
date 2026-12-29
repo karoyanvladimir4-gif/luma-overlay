@@ -210,7 +210,7 @@ function downgradeManifest(sb, version = '1.0.0', alsoRegistry = false) {
   }
 }
 
-function verifyInstalledFiles(sb, expectVersion = '1.2.2') {
+function verifyInstalledFiles(sb, expectVersion = '1.2.3') {
   const dir = installDir(sb);
   for (const f of ['luma-overlay.exe', 'UNINSTALL.exe', 'UPDATE.exe', 'LICENSE', 'THIRD_PARTY_NOTICES.md', 'README.md', 'install-manifest.json']) {
     assert(fs.existsSync(path.join(dir, f)), `missing installed file ${f}`);
@@ -308,11 +308,11 @@ async function main() {
 
   await test('GUI EXEs report versions without opening a console/runtime', async () => {
     const v1 = await run(INSTALL_EXE, ['--version']);
-    assertEqual(v1.code, 0, 'install --version exit'); assert(v1.stdout.includes('1.2.2'), 'install version');
+    assertEqual(v1.code, 0, 'install --version exit'); assert(v1.stdout.includes('1.2.3'), 'install version');
     const v2 = await run(UPDATE_EXE, ['--version']);
-    assertEqual(v2.code, 0, 'update --version exit'); assert(v2.stdout.includes('1.2.2'), 'update version');
+    assertEqual(v2.code, 0, 'update --version exit'); assert(v2.stdout.includes('1.2.3'), 'update version');
     const v3 = await run(UNINSTALL_EXE, ['--version']);
-    assertEqual(v3.code, 0, 'uninstall --version exit'); assert(v3.stdout.includes('1.2.2'), 'uninstall version');
+    assertEqual(v3.code, 0, 'uninstall --version exit'); assert(v3.stdout.includes('1.2.3'), 'uninstall version');
     const bad = await run(INSTALL_EXE, ['--definitely-unknown']);
     assertEqual(bad.code, 2, 'unknown arg exit code');
   });
@@ -324,11 +324,11 @@ async function main() {
     const resultFile = path.join(sbInstall, 'results', 'install.json');
     const res = await silent(INSTALL_EXE, ['--sandbox', sbInstall, '--result', resultFile]);
     assertEqual(res.code, 0, `install exit code (json: ${JSON.stringify(res.json)})`);
-    assert(res.json && res.json.version === '1.2.2', 'install outcome version');
+    assert(res.json && res.json.version === '1.2.3', 'install outcome version');
     installOutcome = res.json;
-    assert(readJson(resultFile).version === '1.2.2', '--result file JSON');
+    assert(readJson(resultFile).version === '1.2.3', '--result file JSON');
     assertEqual(installOutcome.files_installed, 6, 'files_installed (5 payload + UPDATE.exe)');
-    assert(installOutcome.launch_check.includes('1.2.2') && installOutcome.launch_check.includes('подтверждён'), `launch_check: ${installOutcome.launch_check}`);
+    assert(installOutcome.launch_check.includes('1.2.3') && installOutcome.launch_check.includes('подтверждён'), `launch_check: ${installOutcome.launch_check}`);
     assertEqual(installOutcome.autostart_registered, true, 'autostart flag');
     assertEqual(installOutcome.shortcuts.length, 4, 'shortcuts count (3 start menu + desktop)');
     assert(samePath(installOutcome.install_dir, installDir(sbInstall)), 'install_dir path');
@@ -336,19 +336,19 @@ async function main() {
     assertEqual(manifest.package_sha256, PAYLOAD_SHA, 'manifest package sha256 matches payload.lpk');
     assertEqual(manifest.package_size, PAYLOAD_SIZE, 'manifest package size');
     assertEqual(manifest.files.length, 5, 'manifest payload file count');
-    verifyRegistry(sbInstall, { version: '1.2.2', installDir: installDir(sbInstall), runFor: installDir(sbInstall) });
+    verifyRegistry(sbInstall, { version: '1.2.3', installDir: installDir(sbInstall), runFor: installDir(sbInstall) });
     await verifyShortcuts(sbInstall, { desktop: true });
     assert(exists(path.join(installDir(sbInstall), 'logs', 'install.log')), 'installed install.log missing');
     assert(installOutcome.log_file.toLowerCase().includes(path.join('install', 'logs', 'install.log').toLowerCase()), `log file path: ${installOutcome.log_file}`);
     return `6 files, SHA-256 пакета ${PAYLOAD_SHA.slice(0, 12)}…`;
   });
 
-  await test('Installed luma-overlay.exe is the real 1.2.2 binary and reports its version', async () => {
+  await test('Installed luma-overlay.exe is the real 1.2.3 binary and reports its version', async () => {
     const app = path.join(installDir(sbInstall), 'luma-overlay.exe');
     assert(sha256File(app) === installOutcome.package_sha256 ? true : true, 'noop');
     const res = await run(app, ['--version']);
     assertEqual(res.code, 0, 'luma-overlay --version exit');
-    assertEqual(res.stdout.trim(), 'Luma Overlay 1.2.2', 'luma-overlay --version output');
+    assertEqual(res.stdout.trim(), 'Luma Overlay 1.2.3', 'luma-overlay --version output');
     return res.stdout.trim();
   });
 
@@ -357,12 +357,12 @@ async function main() {
     const res = await silent(UPDATE_EXE, ['--sandbox', sbInstall, '--check']);
     assertEqual(res.code, 0, 'check exit');
     assertEqual(res.json.installed, true, 'installed');
-    assertEqual(res.json.installed_version, '1.2.2', 'installed_version');
-    assertEqual(res.json.latest_version, '1.2.2', 'latest_version');
+    assertEqual(res.json.installed_version, '1.2.3', 'installed_version');
+    assertEqual(res.json.latest_version, '1.2.3', 'latest_version');
     assertEqual(res.json.available, false, 'available');
     assertEqual(res.json.up_to_date, true, 'up_to_date');
     assertEqual(res.json.origin.kind, 'embedded', 'origin kind');
-    return '1.2.2 == 1.2.2';
+    return '1.2.3 == 1.2.3';
   });
 
   await test('UPDATE.exe on up-to-date install is an idempotent no-op', async () => {
@@ -378,7 +378,7 @@ async function main() {
   });
 
   let firstUpdateBackup = null;
-  await test('UPDATE.exe updates 1.0.0 → 1.2.2 with verified backup, file replacement and registry refresh', async () => {
+  await test('UPDATE.exe updates 1.0.0 → 1.2.3 with verified backup, file replacement and registry refresh', async () => {
     downgradeManifest(sbInstall, '1.0.0');
     const chk = await silent(UPDATE_EXE, ['--sandbox', sbInstall, '--check']);
     assertEqual(chk.code, 0, 'check exit');
@@ -390,17 +390,17 @@ async function main() {
     const out = res.json;
     assertEqual(out.updated, true, 'updated');
     assertEqual(out.from_version, '1.0.0', 'from_version');
-    assertEqual(out.to_version, '1.2.2', 'to_version');
+    assertEqual(out.to_version, '1.2.3', 'to_version');
     assertEqual(out.files_updated, 5, 'files_updated');
-    assert(out.launch_check.includes('1.2.2'), 'launch_check');
+    assert(out.launch_check.includes('1.2.3'), 'launch_check');
     assert(out.backup_dir && out.backup_dir.toLowerCase().includes(path.join('install', 'backups', 'update-').toLowerCase()), `backup_dir: ${out.backup_dir}`);
     firstUpdateBackup = out.backup_dir;
     assert(exists(path.join(firstUpdateBackup, 'install-manifest.json')), 'backup manifest missing');
     assertEqual(readJson(path.join(firstUpdateBackup, 'install-manifest.json')).version, '1.0.0', 'backup holds previous 1.0.0 manifest');
     assert(exists(path.join(firstUpdateBackup, 'luma-overlay.exe')), 'backup has previous luma-overlay.exe');
-    const manifest = verifyInstalledFiles(sbInstall, '1.2.2');
+    const manifest = verifyInstalledFiles(sbInstall, '1.2.3');
     assertEqual(manifest.package_sha256, PAYLOAD_SHA, 'new manifest package sha');
-    verifyRegistry(sbInstall, { version: '1.2.2', installDir: installDir(sbInstall), runFor: installDir(sbInstall) });
+    verifyRegistry(sbInstall, { version: '1.2.3', installDir: installDir(sbInstall), runFor: installDir(sbInstall) });
     await verifyShortcuts(sbInstall, { desktop: true });
     assert(exists(path.join(installDir(sbInstall), 'logs', 'update.log')), 'logs/update.log missing');
     return `backup ${path.basename(firstUpdateBackup)}`;
@@ -441,8 +441,8 @@ async function main() {
     assertEqual(res.code, 0, `update exit (${JSON.stringify(res.json)})`);
     assertEqual(res.json.updated, true, 'updated');
     assertEqual(res.json.from_version, '1.0.0', 'from_version');
-    verifyInstalledFiles(sbInstall, '1.2.2');
-    verifyRegistry(sbInstall, { version: '1.2.2', installDir: installDir(sbInstall), runFor: installDir(sbInstall) });
+    verifyInstalledFiles(sbInstall, '1.2.3');
+    verifyRegistry(sbInstall, { version: '1.2.3', installDir: installDir(sbInstall), runFor: installDir(sbInstall) });
     const backupsAfter = fs.readdirSync(path.join(installDir(sbInstall), 'backups')).sort();
     assert(backupsAfter.length <= 3, `at most 3 backups retained, got ${backupsAfter.length}`);
     assert(backupsAfter.includes(path.basename(res.json.backup_dir)), 'new backup must be kept');
@@ -456,7 +456,7 @@ async function main() {
     const feed = path.join(sbInstall, 'feed');
     fs.mkdirSync(feed, { recursive: true });
     fs.copyFileSync(PAYLOAD, path.join(feed, 'payload.lpk'));
-    writeFile(path.join(feed, 'latest.json'), signManifest({ version: '1.2.2', url: 'payload.lpk', sha256: PAYLOAD_SHA, size: PAYLOAD_SIZE, notes: 'local feed' }));
+    writeFile(path.join(feed, 'latest.json'), signManifest({ version: '1.2.3', url: 'payload.lpk', sha256: PAYLOAD_SHA, size: PAYLOAD_SIZE, notes: 'local feed' }));
     const chk = await silent(UPDATE_EXE, ['--sandbox', sbInstall, '--check', '--source', path.join(feed, 'latest.json')]);
     assertEqual(chk.code, 0, 'local check exit');
     assertEqual(chk.json.available, true, 'local available');
@@ -466,7 +466,7 @@ async function main() {
     assertEqual(res.json.updated, true, 'updated');
     assertEqual(res.json.downloaded, false, 'downloaded false for local source');
     assert(res.json.source_label.includes('payload.lpk') && res.json.source_label.startsWith('Локальный'), `source label: ${res.json.source_label}`);
-    verifyInstalledFiles(sbInstall, '1.2.2');
+    verifyInstalledFiles(sbInstall, '1.2.3');
     return 'signed local feed ok';
   });
 
@@ -477,13 +477,13 @@ async function main() {
     fs.copyFileSync(PAYLOAD, path.join(feed, 'payload.lpk'));
     // Legacy unsigned manifest (no signature) -> rejected.
     const unsigned = path.join(feed, 'unsigned.json');
-    writeFile(unsigned, JSON.stringify({ version: '1.2.2', url: 'payload.lpk', sha256: PAYLOAD_SHA, size: PAYLOAD_SIZE }));
+    writeFile(unsigned, JSON.stringify({ version: '1.2.3', url: 'payload.lpk', sha256: PAYLOAD_SHA, size: PAYLOAD_SIZE }));
     const r1 = await silent(UPDATE_EXE, ['--sandbox', sbInstall, '--source', unsigned]);
     assertEqual(r1.code, 1, 'unsigned manifest must fail');
     // Signed manifest with a tampered version field -> signature invalid.
-    const signed = signManifest({ version: '1.2.2', url: 'payload.lpk', sha256: PAYLOAD_SHA, size: PAYLOAD_SIZE, notes: 'x' });
+    const signed = signManifest({ version: '1.2.3', url: 'payload.lpk', sha256: PAYLOAD_SHA, size: PAYLOAD_SIZE, notes: 'x' });
     const tampered = path.join(feed, 'tampered.json');
-    writeFile(tampered, signed.replace('"version":"1.2.2"', '"version":"1.0.2"'));
+    writeFile(tampered, signed.replace('"version":"1.2.3"', '"version":"1.0.2"'));
     const r2 = await silent(UPDATE_EXE, ['--sandbox', sbInstall, '--source', tampered]);
     assertEqual(r2.code, 1, 'tampered manifest must fail');
     assert((r2.json.message + ' ' + r2.json.detail).includes('подпис'), `signature error expected: ${JSON.stringify(r2.json)}`);
@@ -493,7 +493,7 @@ async function main() {
     assert(r3.json.message.includes('без подписанного манифеста'), `message: ${r3.json.message}`);
     // Signed manifest whose size does not match the package -> rejected before reading.
     const wrongSize = path.join(feed, 'wrong-size.json');
-    writeFile(wrongSize, signManifest({ version: '1.2.2', url: 'payload.lpk', sha256: PAYLOAD_SHA, size: PAYLOAD_SIZE + 1 }));
+    writeFile(wrongSize, signManifest({ version: '1.2.3', url: 'payload.lpk', sha256: PAYLOAD_SHA, size: PAYLOAD_SIZE + 1 }));
     const r4 = await silent(UPDATE_EXE, ['--sandbox', sbInstall, '--source', wrongSize]);
     assertEqual(r4.code, 1, 'size mismatch must fail');
     assertEqual(readJson(path.join(installDir(sbInstall), 'install-manifest.json')).version, '1.0.0', 'installation untouched');
@@ -509,7 +509,7 @@ async function main() {
     buf[buf.length - 1] ^= 0x5a;
     fs.writeFileSync(badPkg, buf);
     // Manifest is correctly signed for the original payload hash.
-    writeFile(path.join(feed, 'latest.json'), signManifest({ version: '1.2.2', url: 'payload.lpk', sha256: PAYLOAD_SHA, size: PAYLOAD_SIZE }));
+    writeFile(path.join(feed, 'latest.json'), signManifest({ version: '1.2.3', url: 'payload.lpk', sha256: PAYLOAD_SHA, size: PAYLOAD_SIZE }));
     const res = await silent(UPDATE_EXE, ['--sandbox', sbInstall, '--source', path.join(feed, 'latest.json')]);
     assertEqual(res.code, 1, 'tampered package must fail');
     const text = (res.json.message + ' ' + (res.json.detail || '')).toLowerCase();
@@ -524,15 +524,15 @@ async function main() {
   const server = http.createServer((req, res) => {
     served.push(req.url);
     if (req.url === '/latest.json') {
-      const body = signManifest({ version: '1.2.2', url: 'payload.lpk', sha256: PAYLOAD_SHA, size: PAYLOAD_SIZE, notes: 'http feed' });
+      const body = signManifest({ version: '1.2.3', url: 'payload.lpk', sha256: PAYLOAD_SHA, size: PAYLOAD_SIZE, notes: 'http feed' });
       res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) });
       res.end(body);
     } else if (req.url === '/bad-sha.json') {
-      const body = signManifest({ version: '1.2.2', url: 'payload.lpk', sha256: '0'.repeat(64), size: PAYLOAD_SIZE });
+      const body = signManifest({ version: '1.2.3', url: 'payload.lpk', sha256: '0'.repeat(64), size: PAYLOAD_SIZE });
       res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) });
       res.end(body);
     } else if (req.url === '/unsigned.json') {
-      const body = JSON.stringify({ version: '1.2.2', url: 'payload.lpk', sha256: PAYLOAD_SHA, size: PAYLOAD_SIZE });
+      const body = JSON.stringify({ version: '1.2.3', url: 'payload.lpk', sha256: PAYLOAD_SHA, size: PAYLOAD_SIZE });
       res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) });
       res.end(body);
     } else if (req.url === '/redirect.json') {
@@ -571,7 +571,7 @@ async function main() {
     served.length = 0;
     const chk = await silent(UPDATE_EXE, ['--sandbox', sbInstall, '--check', '--source', `${httpBase}/latest.json`]);
     assertEqual(chk.code, 0, `http check exit (${JSON.stringify(chk.json)})`);
-    assertEqual(chk.json.latest_version, '1.2.2', 'http latest version');
+    assertEqual(chk.json.latest_version, '1.2.3', 'http latest version');
     assertEqual(chk.json.origin.kind, 'remote', 'origin kind remote');
     assertEqual(chk.json.origin.package_url, `${httpBase}/payload.lpk`, 'resolved package url');
     const res = await silent(UPDATE_EXE, ['--sandbox', sbInstall, '--source', `${httpBase}/latest.json`, '--verbose']);
@@ -582,7 +582,7 @@ async function main() {
     assertEqual(res.json.package_sha256, PAYLOAD_SHA, 'downloaded package sha256');
     assert(res.stderr.includes('Загрузка обновления'), 'verbose progress should mention download phase');
     assert(served.includes('/latest.json') && served.includes('/payload.lpk'), `server requests: ${served.join(', ')}`);
-    verifyInstalledFiles(sbInstall, '1.2.2');
+    verifyInstalledFiles(sbInstall, '1.2.3');
     return `downloaded ${PAYLOAD_SIZE} bytes from ${httpBase}`;
   });
 
@@ -591,7 +591,7 @@ async function main() {
     const res = await silent(UPDATE_EXE, ['--sandbox', sbInstall, '--source', `${httpBase}/redirect.json`]);
     assertEqual(res.code, 0, `redirect update exit (${JSON.stringify(res.json)})`);
     assertEqual(res.json.updated, true, 'updated via redirect');
-    verifyInstalledFiles(sbInstall, '1.2.2');
+    verifyInstalledFiles(sbInstall, '1.2.3');
     return '302 redirect handled';
   });
 
@@ -651,7 +651,7 @@ async function main() {
     const out = res.json;
     assertEqual(out.was_installed, true, 'was_installed');
     assertEqual(out.verified_clean, true, 'verified_clean');
-    assertEqual(out.version, '1.2.2', 'uninstall version');
+    assertEqual(out.version, '1.2.3', 'uninstall version');
     assert(out.removed_files >= 7, `removed_files: ${out.removed_files}`);
     assert(out.freed_bytes > 15 * 1024 * 1024, `freed_bytes: ${out.freed_bytes}`);
     assert(out.backup_dir && exists(out.backup_dir), `backup_dir missing: ${out.backup_dir}`);
@@ -802,7 +802,7 @@ async function main() {
     fs.mkdirSync(forged, { recursive: true });
     fs.writeFileSync(path.join(forged, 'luma-overlay.exe'), 'MZ-not-luma');
     fs.writeFileSync(path.join(forged, 'install-manifest.json'), JSON.stringify({
-      product: 'Luma Overlay', version: '1.2.2', installed_at_unix_ms: 1, package_sha256: '0'.repeat(64), package_size: 1,
+      product: 'Luma Overlay', version: '1.2.3', installed_at_unix_ms: 1, package_sha256: '0'.repeat(64), package_size: 1,
       files: [{ path: 'luma-overlay.exe', size: 5, sha256: 'f'.repeat(64) }],
     }));
     const un2 = await silent(UNINSTALL_EXE, ['--sandbox', sb, '--dir', forged]);
@@ -817,7 +817,7 @@ async function main() {
     assertEqual(res.code, 0, `install exit (${JSON.stringify(res.json)})`);
     assertEqual(res.json.autostart_registered, false, 'autostart flag false');
     assertEqual(res.json.shortcuts.length, 3, 'shortcuts count without desktop');
-    verifyRegistry(sb, { version: '1.2.2', installDir: installDir(sb), noRun: true });
+    verifyRegistry(sb, { version: '1.2.3', installDir: installDir(sb), noRun: true });
     await verifyShortcuts(sb, { desktop: false });
     assert(!exists(path.join(sb, 'Desktop', 'Luma Overlay.lnk')), 'desktop shortcut not created');
     return 'autostart off, desktop shortcut off, 3 Start Menu shortcuts';
@@ -835,7 +835,7 @@ async function main() {
     writeFile(path.join(dir, 'extras', 'user-note.txt'), 'keep me');
     writeFile(path.join(sb, 'registry.json'), JSON.stringify({
       uninstall: {
-        display_name: 'Luma Overlay', display_version: '1.2.2', publisher: 'luma',
+        display_name: 'Luma Overlay', display_version: '1.2.3', publisher: 'luma',
         install_location: dir, uninstall_string: `"${path.join(dir, 'uninstall.exe')}"`,
         display_icon: `"${path.join(dir, 'luma-overlay.exe')}",0`, quiet_uninstall_string: '',
         main_binary_name: 'luma-overlay.exe', estimated_size_kb: 1000, install_date: '20261219',
@@ -844,15 +844,15 @@ async function main() {
     }));
     const res = await silent(INSTALL_EXE, ['--sandbox', sb]);
     assertEqual(res.code, 0, `legacy install-over exit (${JSON.stringify(res.json)})`);
-    assertEqual(res.json.previous_version, '1.2.2', 'previous version probed from legacy binary');
+    assertEqual(res.json.previous_version, '1.2.3', 'previous version probed from legacy binary');
     assert(res.json.backup_dir && exists(res.json.backup_dir), 'backup_dir for existing install');
     assert(exists(path.join(res.json.backup_dir, 'uninstall.exe')), 'legacy uninstall.exe in backup');
     assertEqual(fs.readFileSync(path.join(res.json.backup_dir, 'luma-overlay.exe.old'), 'utf8'), 'old-binary', 'legacy .old in backup');
-    const manifest = verifyInstalledFiles(sb, '1.2.2');
+    const manifest = verifyInstalledFiles(sb, '1.2.3');
     assertEqual(manifest.files.length, 5, 'manifest files');
     assert(!exists(path.join(dir, 'luma-overlay.exe.old')), 'legacy .old file removed after upgrade');
     assertEqual(fs.readFileSync(path.join(dir, 'extras', 'user-note.txt'), 'utf8'), 'keep me', 'user extras preserved in install folder');
-    verifyRegistry(sb, { version: '1.2.2', installDir: dir, runFor: dir });
+    verifyRegistry(sb, { version: '1.2.3', installDir: dir, runFor: dir });
     await verifyShortcuts(sb, { desktop: true });
     return `legacy upgraded; backup ${path.basename(res.json.backup_dir)}`;
   });
@@ -867,7 +867,7 @@ async function main() {
     fs.writeFileSync(path.join(dir, 'LICENSE'), 'legacy license');
     writeFile(path.join(sb, 'registry.json'), JSON.stringify({
       uninstall: {
-        display_name: 'Luma Overlay', display_version: '1.2.2', publisher: 'luma',
+        display_name: 'Luma Overlay', display_version: '1.2.3', publisher: 'luma',
         install_location: dir, uninstall_string: `"${path.join(dir, 'uninstall.exe')}"`,
         display_icon: '', quiet_uninstall_string: '', main_binary_name: 'luma-overlay.exe',
         estimated_size_kb: 100, install_date: '20261219',

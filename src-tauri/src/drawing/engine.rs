@@ -4,7 +4,7 @@
 //! pointer events and renders its output; tests drive it directly.
 
 use super::dirty::{copy_rect, IntRect};
-use super::geometry::{rotate_point, Point, Rect};
+use super::geometry::{distance_point_segment, rotate_point, Point, Rect};
 use super::history::{History, SceneSnapshot};
 use super::limits::*;
 use super::objects::*;
@@ -14,8 +14,8 @@ use super::renderer::{
     render_preview_object, render_scene_filtered, render_scene_spotlights, render_selection_ui,
     reset_preview_path_cache, set_path_cache_scale, set_render_quality, trim_path_caches,
     wrap_text, ChoiceVisual, Handle, LaserPoint, PathCacheStats, RenderCtx, RenderQuality,
-    SelectionVisual, CHOICE_FONT_PX, CHOICE_GAP, CHOICE_ITEM_H, CHOICE_MIN_W, CHOICE_PAD,
-    CHOICE_TEXT_PAD, LASER_LIFETIME_MS,
+    SelectionVisual, VertexVisual, CHOICE_FONT_PX, CHOICE_GAP, CHOICE_ITEM_H, CHOICE_MIN_W,
+    CHOICE_PAD, CHOICE_TEXT_PAD, LASER_LIFETIME_MS,
 };
 use super::shape_catalog::{ShapeAlgorithm, ShapeBaseId, ShapePower};
 use super::spatial::{SpatialBuildKey, SpatialIndex};
@@ -780,11 +780,56 @@ struct RulerG {
     opacity: f32,
 }
 
+/// Screen-pixel movement before a press on the Freeform tool switches from
+/// click-a-corner mode to drag-to-sketch (lasso) mode.
+const FREEFORM_DRAG_THRESHOLD_PX: f32 = 5.0;
+/// Screen-pixel snap radius around the first corner that closes the outline.
+const FREEFORM_CLOSE_SNAP_PX: f32 = 11.0;
+/// Screen-pixel grab radius of a selected freeform shape's corner handles.
+const FREEFORM_VERTEX_HIT_PX: f32 = 9.0;
+/// Upper bound on raw pointer samples kept while drag-sketching one shape
+/// (the finished outline is simplified well below this).
+const FREEFORM_MAX_DRAG_SAMPLES: usize = 2048;
+/// Maximum corner count produced by simplifying a drag-sketched outline.
+const FREEFORM_DRAG_MAX_VERTICES: usize = 96;
+
 struct FreeformG {
     canvas: CanvasKind,
+    /// Current outline points: clicked corners, or click corners plus the
+    /// smoothed drag samples while `dragging` is active.
     points: Vec<Point>,
     hover: Point,
     style: ShapeStyle,
+    /// Left button is currently held for this gesture.
+    pressed: bool,
+    /// Canvas position where the current press started.
+    press_pos: Point,
+    /// The gesture started with the current press (no earlier clicks).
+    fresh: bool,
+    /// A press turned into a drag-sketch stroke.
+    dragging: bool,
+    /// The finished outline came from a drag and should be simplified.
+    dragged: bool,
+    /// Corners placed before the current drag stroke started. Empty for a
+    /// drag that started a brand-new shape.
+    drag_base: Vec<Point>,
+    smoother: Option<StrokeSmoother>,
+    smoothing: f32,
+    min_sample_dist: f32,
+}
+
+/// Drag of one corner handle of a selected freeform shape.
+struct VertexG {
+    canvas: CanvasKind,
+    obj_id: u64,
+    /// Index of the object in `canvas.objects`.
+    index: usize,
+    /// Starting object with any rotation baked into its vertices, so local
+    /// coordinates equal world coordinates during the drag.
+    obj_start: Object,
+    vertex: usize,
+    before: Option<Vec<Object>>,
+    overlay_only: bool,
 }
 
 struct ScreenshotG {
@@ -805,6 +850,7 @@ enum Gesture {
     Spotlight(SpotlightG),
     Ruler(RulerG),
     Freeform(FreeformG),
+    Vertex(VertexG),
     Screenshot(ScreenshotG),
 }
 
@@ -1463,13 +1509,11 @@ impl Engine {
         self.shape_choice = None;
         let mut events = Vec::new();
         let old = self.params.tool;
-        // Finish interactions that belong to the previous tool.
+        // Finish interactions that belong to the previous tool. A valid
+        // in-progress freeform outline is committed here just like other
+        // shapes, so picking another tool never discards it.
         events.extend(self.finish_gesture_gracefully(&NoScreen));
         events.extend(self.finish_text_edit(true));
-        // Leaving freeform mid-way cancels it rather than committing.
-        if matches!(self.gesture, Some(Gesture::Freeform(_))) {
-            self.cancel_gesture();
-        }
         if (new_tool == ToolKind::ColorPicker || new_tool == ToolKind::Screenshot)
             && !matches!(old, ToolKind::ColorPicker | ToolKind::Screenshot)
         {
@@ -3095,6 +3139,32 @@ impl Engine {
         None
     }
 
+    /// Index of the freeform corner handle under `canvas_pt`, if any.
+    fn freeform_vertex_index_at(&self, obj: &Object, canvas_pt: Point) -> Option<usize> {
+        let pts = freeform_vertices(obj)?;
+        let radius = FREEFORM_VERTEX_HIT_PX / self.zoom();
+        let mut best: Option<(usize, f32)> = None;
+        for (i, p) in pts.iter().enumerate() {
+            let d = canvas_pt.distance(obj.local_to_world(*p));
+            if d <= radius && best.map_or(true, |(_, bd)| d < bd) {
+                best = Some((i, d));
+            }
+        }
+        best.map(|(i, _)| i)
+    }
+
+    /// Corner index under the last known hover position for the selected
+    /// single freeform shape (drives the live handle highlight).
+    fn selected_freeform_hover_vertex(&self) -> Option<usize> {
+        let c = self.active_canvas();
+        if c.selected.len() != 1 {
+            return None;
+        }
+        let obj = c.find(c.selected[0])?;
+        let hover = self.hover_canvas?;
+        self.freeform_vertex_index_at(obj, hover)
+    }
+
     fn click_count(&mut self, button: PointerButton, screen: Point, now_ms: f64) -> u8 {
         let count = match self.last_down {
             Some((b, p, t)) if b == button && now_ms - t <= 480.0 && p.distance(screen) <= 6.0 => 2,
@@ -3123,12 +3193,24 @@ impl Engine {
         let z = self.zoom();
         let tool = self.effective_tool();
         let cpt = self.screen_to_canvas(screen);
+        if tool == ToolKind::Freeform {
+            if let Some(Gesture::Freeform(g)) = &self.gesture {
+                if !g.dragging && g.points.len() >= 3 {
+                    if let Some(first) = g.points.first() {
+                        if cpt.distance(*first) <= FREEFORM_CLOSE_SNAP_PX / z {
+                            return CursorHint::Hand;
+                        }
+                    }
+                }
+            }
+        }
         if let Some(g) = &self.gesture {
             match g {
                 Gesture::Pan(_) => return CursorHint::SizeAll,
                 Gesture::Move(_) => return CursorHint::Move,
                 Gesture::Resize(g) => return resize_cursor(g.handle),
                 Gesture::Rotate(_) => return CursorHint::Hand,
+                Gesture::Vertex(_) => return CursorHint::Move,
                 _ => {}
             }
         }
@@ -3137,6 +3219,9 @@ impl Engine {
                 if self.active_canvas().selected.len() == 1 {
                     let id = self.active_canvas().selected[0];
                     if let Some(obj) = self.active_canvas().find(id) {
+                        if self.freeform_vertex_index_at(obj, cpt).is_some() {
+                            return CursorHint::Move;
+                        }
                         if let Some(h) = self.handle_hit_test(obj, cpt) {
                             return if h == Handle::Rotate {
                                 CursorHint::Hand
@@ -3325,6 +3410,44 @@ impl Engine {
                     if let Some(obj) = self.active_canvas().find(sel_id).cloned() {
                         let editing_this = matches!(&self.text_edit, Some(e) if matches!(e.target, EditTarget::Text{id}|EditTarget::Sticky{id} if id == sel_id));
                         if !editing_this {
+                            // Freeform corners win over the bounding-box handles
+                            // (they are drawn above them): Alt+click removes a
+                            // corner, a plain press starts reshaping it.
+                            if let Some(vertex) = self.freeform_vertex_index_at(&obj, cpt) {
+                                let sel_idx = self
+                                    .canvas(canvas)
+                                    .objects
+                                    .iter()
+                                    .position(|o| o.id == sel_id)
+                                    .unwrap_or(0);
+                                if mods.alt {
+                                    if let Some(new_obj) = delete_freeform_vertex(&obj, vertex) {
+                                        let before = self.canvas(canvas).objects.clone();
+                                        let c = self.canvas_mut(canvas);
+                                        if let Some(slot) = c.objects.get_mut(sel_idx) {
+                                            *slot = new_obj;
+                                        }
+                                        c.record_before(before);
+                                        self.dirty = true;
+                                        events.push(EngineEvent::DocumentChanged { canvas });
+                                    }
+                                    return events;
+                                }
+                                let before = self.canvas(canvas).objects.clone();
+                                let obj_start = bake_freeform_rotation(&obj);
+                                let overlay_only = self.begin_transform_layer(canvas, &[obj.id]);
+                                self.gesture = Some(Gesture::Vertex(VertexG {
+                                    canvas,
+                                    obj_id: obj.id,
+                                    index: sel_idx,
+                                    obj_start,
+                                    vertex,
+                                    before: Some(before),
+                                    overlay_only,
+                                }));
+                                self.dirty = true;
+                                return events;
+                            }
                             if let Some(handle) = self.handle_hit_test(&obj, cpt) {
                                 let before = self.canvas(canvas).objects.clone();
                                 let sel_idx = self
@@ -3369,6 +3492,39 @@ impl Engine {
                                         overlay_only,
                                     }));
                                 }
+                                return events;
+                            }
+                        }
+                    }
+                }
+
+                // Double-click on a selected freeform edge inserts a new corner.
+                if clicks == 2 && self.active_canvas().selected.len() == 1 {
+                    let sel_id = self.active_canvas().selected[0];
+                    if let Some(obj) = self.active_canvas().find(sel_id).cloned() {
+                        if freeform_vertices(&obj)
+                            .is_some_and(|pts| pts.len() < MAX_FREEFORM_POINTS)
+                        {
+                            if let Some(new_obj) = insert_freeform_vertex_on_edge(
+                                &obj,
+                                cpt,
+                                8.0 / z,
+                                FREEFORM_VERTEX_HIT_PX / z,
+                            ) {
+                                let sel_idx = self
+                                    .canvas(canvas)
+                                    .objects
+                                    .iter()
+                                    .position(|o| o.id == sel_id)
+                                    .unwrap_or(0);
+                                let before = self.canvas(canvas).objects.clone();
+                                let c = self.canvas_mut(canvas);
+                                if let Some(slot) = c.objects.get_mut(sel_idx) {
+                                    *slot = new_obj;
+                                }
+                                c.record_before(before);
+                                self.dirty = true;
+                                events.push(EngineEvent::DocumentChanged { canvas });
                                 return events;
                             }
                         }
@@ -3550,22 +3706,38 @@ impl Engine {
 
         if let Some(kind) = self.params.tool.shape_kind() {
             if kind == ShapeKind::Freeform {
+                let fill = if self.params.fill_enabled {
+                    Some(self.params.fill_color)
+                } else {
+                    None
+                };
                 let style = ShapeStyle {
                     kind,
                     color: self.params.color,
                     opacity: self.params.opacity,
                     width: self.params.size,
-                    fill: None,
+                    fill,
                     corner_radius: 0.0,
                 };
-                // Continue an existing polygon: each click adds a vertex, a double
-                // click finishes it (without duplicating the last vertex).
+                // Universal freeform: click to place corners (click the first
+                // corner / double-click to finish), or press and drag to sketch
+                // a smooth closed outline in one stroke.
                 if matches!(self.gesture, Some(Gesture::Freeform(_))) {
                     let Some(Gesture::Freeform(mut g)) = self.gesture.take() else {
                         unreachable!()
                     };
                     if clicks == 2 {
                         g.hover = cpt;
+                        g.pressed = false;
+                        self.gesture = Some(Gesture::Freeform(g));
+                        return self.finish_freeform();
+                    }
+                    // Clicking the first corner closes the outline.
+                    if g.points.len() >= 3
+                        && cpt.distance(g.points[0]) <= FREEFORM_CLOSE_SNAP_PX / z
+                    {
+                        g.hover = g.points[0];
+                        g.pressed = false;
                         self.gesture = Some(Gesture::Freeform(g));
                         return self.finish_freeform();
                     }
@@ -3578,6 +3750,13 @@ impl Engine {
                         g.points.push(cpt);
                     }
                     g.hover = cpt;
+                    g.pressed = true;
+                    g.press_pos = cpt;
+                    g.fresh = false;
+                    g.dragging = false;
+                    g.dragged = false;
+                    g.drag_base.clear();
+                    g.smoother = None;
                     self.gesture = Some(Gesture::Freeform(g));
                     self.update_freeform_preview();
                     self.dirty = true;
@@ -3588,6 +3767,15 @@ impl Engine {
                     points: vec![cpt],
                     hover: cpt,
                     style,
+                    pressed: true,
+                    press_pos: cpt,
+                    fresh: true,
+                    dragging: false,
+                    dragged: false,
+                    drag_base: Vec::new(),
+                    smoother: None,
+                    smoothing: self.params.smoothing,
+                    min_sample_dist: (self.params.min_point_distance / z).max(0.25 / z),
                 }));
                 self.update_freeform_preview();
                 self.dirty = true;
@@ -3742,32 +3930,7 @@ impl Engine {
         let Some(Gesture::Freeform(g)) = &self.gesture else {
             return;
         };
-        if g.points.is_empty() {
-            self.preview = None;
-            return;
-        }
-        let mut pts = g.points.clone();
-        // Rubber-band to the hover point.
-        if pts
-            .last()
-            .map(|p| p.distance(g.hover) > 1.0)
-            .unwrap_or(false)
-        {
-            pts.push(g.hover);
-        }
-        let obj = Object::new(
-            0,
-            ObjectGeometry::Shape(ShapeData {
-                kind: ShapeKind::Freeform,
-                geometry: ShapeGeometry::Freeform(pts),
-                width: g.style.width,
-                fill: None,
-                corner_radius: 0.0,
-            }),
-            g.style.color,
-            g.style.opacity,
-        );
-        self.preview = Some(obj);
+        self.preview = freeform_preview_object(g, self.zoom());
     }
 
     fn cancel_in_progress_drawing(&mut self) {
@@ -3796,6 +3959,11 @@ impl Engine {
                 self.dirty = true;
             }
             Some(Gesture::Rotate(g)) => {
+                self.end_transform_layer(g.canvas);
+                self.preview = None;
+                self.dirty = true;
+            }
+            Some(Gesture::Vertex(g)) => {
                 self.end_transform_layer(g.canvas);
                 self.preview = None;
                 self.dirty = true;
@@ -3864,11 +4032,13 @@ impl Engine {
             Gesture::Ruler(rg) => {
                 events.extend(self.commit_ruler(&rg));
             }
-            Gesture::Screenshot(_)
-            | Gesture::Marquee(_)
-            | Gesture::Freeform(_)
-            | Gesture::Erase(_)
-            | Gesture::Pan(_) => {
+            Gesture::Freeform(fg) => {
+                // Keep a valid outline when the tool changes, the overlay is
+                // dismissed, or undo/redo interrupts the drawing.
+                let fg = flush_freeform_drag(fg);
+                events.extend(self.commit_freeform(fg));
+            }
+            Gesture::Screenshot(_) | Gesture::Marquee(_) | Gesture::Erase(_) | Gesture::Pan(_) => {
                 let _ = access;
             }
             Gesture::Move(m) => {
@@ -3887,6 +4057,12 @@ impl Engine {
                 self.end_transform_layer(r.canvas);
                 if r.before.is_none() {
                     events.push(EngineEvent::DocumentChanged { canvas: r.canvas });
+                }
+            }
+            Gesture::Vertex(v) => {
+                self.end_transform_layer(v.canvas);
+                if v.before.is_none() {
+                    events.push(EngineEvent::DocumentChanged { canvas: v.canvas });
                 }
             }
         }
@@ -4169,21 +4345,34 @@ impl Engine {
         let Some(Gesture::Freeform(g)) = self.gesture.take() else {
             return Vec::new();
         };
+        let g = flush_freeform_drag(g);
+        self.commit_freeform(g)
+    }
+
+    fn commit_freeform(&mut self, g: FreeformG) -> Vec<EngineEvent> {
+        let FreeformG {
+            canvas,
+            points,
+            style,
+            dragged,
+            ..
+        } = g;
         self.preview = None;
         self.dirty = true;
-        if g.points.len() < 3 {
+        let zoom = self.canvas(canvas).view.zoom.max(0.01);
+        let points = if dragged {
+            simplify_freeform_outline(&points, zoom)
+        } else {
+            points
+        };
+        if points.len() < 3 {
             return Vec::new();
         }
-        let fill = if self.params.fill_enabled {
-            Some(self.params.fill_color)
-        } else {
-            None
-        };
-        let c = self.canvas_mut(g.canvas);
+        let c = self.canvas_mut(canvas);
         if !c.has_object_capacity(1) {
             return vec![full_canvas_toast()];
         }
-        if canvas_points_used(c).saturating_add(g.points.len()) > MAX_CANVAS_POINTS {
+        if canvas_points_used(c).saturating_add(points.len()) > MAX_CANVAS_POINTS {
             return vec![EngineEvent::Toast(format!(
                 "Too many stroke points on this canvas (limit {MAX_CANVAS_POINTS})"
             ))];
@@ -4193,26 +4382,30 @@ impl Engine {
             id,
             ObjectGeometry::Shape(ShapeData {
                 kind: ShapeKind::Freeform,
-                geometry: ShapeGeometry::Freeform(g.points),
-                width: g.style.width,
-                fill,
+                geometry: ShapeGeometry::Freeform(points),
+                width: style.width,
+                fill: style.fill,
                 corner_radius: 0.0,
             }),
-            g.style.color,
-            g.style.opacity,
+            style.color,
+            style.opacity,
         );
         let before = c.objects.clone();
         c.objects.push(obj);
         c.record_before(before);
         c.selected.clear();
-        vec![EngineEvent::DocumentChanged { canvas: g.canvas }]
+        vec![EngineEvent::DocumentChanged { canvas }]
     }
 
     pub fn pointer_move(&mut self, screen: Point, mods: Mods, now_ms: f64) -> Vec<EngineEvent> {
-        // Always update hover info for eraser ring / laser.
+        // Always update hover info for eraser ring / laser / corner highlight.
+        let prev_vertex_hover = self.selected_freeform_hover_vertex();
         self.hover_screen = Some(screen);
         let cpt = self.screen_to_canvas(screen);
         self.hover_canvas = Some(cpt);
+        if self.selected_freeform_hover_vertex() != prev_vertex_hover {
+            self.dirty = true;
+        }
         let tool = self.effective_tool();
         if tool == ToolKind::Laser && self.text_edit.is_none() {
             self.push_laser_point(cpt.x, cpt.y, now_ms);
@@ -4450,6 +4643,23 @@ impl Engine {
                     self.dirty = true;
                 }
             }
+            Gesture::Vertex(g) => {
+                if let Some(obj) = move_freeform_vertex(&g.obj_start, g.vertex, cpt) {
+                    if let Some(before) = g.before.take() {
+                        self.canvas_mut(g.canvas).record_before(before);
+                    }
+                    let c = self.canvas_mut(g.canvas);
+                    if let Some(slot) = c.objects.get_mut(g.index) {
+                        if slot.id == g.obj_id {
+                            *slot = obj;
+                        }
+                    }
+                    if !g.overlay_only {
+                        c.touch_revision();
+                    }
+                    self.dirty = true;
+                }
+            }
             Gesture::Marquee(g) => {
                 g.current = cpt;
                 self.dirty = true;
@@ -4524,7 +4734,34 @@ impl Engine {
             }
             Gesture::Freeform(g) => {
                 g.hover = cpt;
-                self.update_freeform_preview();
+                let z = self.zoom();
+                if g.pressed {
+                    if !g.dragging {
+                        // Holding and moving turns the press into a freehand
+                        // lasso stroke instead of a clicked corner.
+                        if g.press_pos.distance(cpt) > FREEFORM_DRAG_THRESHOLD_PX / z {
+                            g.dragging = true;
+                            g.dragged = true;
+                            g.drag_base = if g.fresh {
+                                Vec::new()
+                            } else {
+                                g.points.clone()
+                            };
+                            let mut sm = StrokeSmoother::new(
+                                g.smoothing,
+                                false,
+                                g.min_sample_dist,
+                                g.style.width,
+                            );
+                            sm.add_sample(g.press_pos.x, g.press_pos.y, now_ms);
+                            g.smoother = Some(sm);
+                            append_freeform_drag_sample(g, cpt, now_ms);
+                        }
+                    } else {
+                        append_freeform_drag_sample(g, cpt, now_ms);
+                    }
+                }
+                self.preview = freeform_preview_object(g, z);
                 self.dirty = true;
             }
             Gesture::Screenshot(g) => {
@@ -4652,6 +4889,12 @@ impl Engine {
                     events.push(EngineEvent::DocumentChanged { canvas: g.canvas });
                 }
             }
+            Gesture::Vertex(g) => {
+                self.end_transform_layer(g.canvas);
+                if g.before.is_none() {
+                    events.push(EngineEvent::DocumentChanged { canvas: g.canvas });
+                }
+            }
             Gesture::Pan(_) => {
                 // Panning does not change the scene.
             }
@@ -4704,9 +4947,20 @@ impl Engine {
                 g.current = cpt;
                 events.extend(self.commit_ruler(&g));
             }
-            Gesture::Freeform(g) => {
-                // Handled on pointer_down (clicks); keep the gesture alive.
-                self.gesture = Some(Gesture::Freeform(g));
+            Gesture::Freeform(mut g) => {
+                g.hover = cpt;
+                if g.dragging || g.smoother.is_some() {
+                    // Release ends a drag-sketched outline immediately.
+                    append_freeform_drag_sample(&mut g, cpt, now_ms);
+                    let g = flush_freeform_drag(g);
+                    events.extend(self.commit_freeform(g));
+                } else {
+                    // A plain click just placed a corner; keep collecting.
+                    g.pressed = false;
+                    g.fresh = false;
+                    self.gesture = Some(Gesture::Freeform(g));
+                    self.dirty = true;
+                }
             }
             Gesture::Screenshot(g) => {
                 let rect = Rect::from_points(g.start, cpt);
@@ -4784,14 +5038,30 @@ impl Engine {
         self.finish_gesture_gracefully(&NoScreen)
     }
 
-    /// Handle Enter / Esc for multi-click tools (freeform).
+    /// Handle Enter / Esc / Backspace for multi-click tools (freeform).
+    /// Enter finishes and commits; Esc discards the in-progress outline;
+    /// Backspace removes the last placed corner.
     pub fn key_command(&mut self, vk: u32) -> Vec<EngineEvent> {
         if self.text_edit.is_some() {
             return self.text_input_key(vk);
         }
         if let Some(Gesture::Freeform(_)) = self.gesture {
-            if vk == 0x0D || vk == 0x1B {
+            if vk == 0x0D {
                 return self.finish_freeform();
+            }
+            if vk == 0x1B {
+                self.cancel_gesture();
+                return Vec::new();
+            }
+            if vk == 0x08 {
+                let z = self.zoom();
+                if let Some(Gesture::Freeform(g)) = &mut self.gesture {
+                    if !g.dragging && g.points.len() > 1 {
+                        g.points.pop();
+                        self.preview = freeform_preview_object(g, z);
+                        self.dirty = true;
+                    }
+                }
             }
         }
         Vec::new()
@@ -5291,6 +5561,25 @@ impl Engine {
                             obj.local_bounds().y,
                         )));
                         ui.rotate_handle = Some(rotate_handle_position(obj, z));
+                        if let Some(pts) = freeform_vertices(obj) {
+                            let hover_vertex = self
+                                .hover_canvas
+                                .and_then(|h| self.freeform_vertex_index_at(obj, h));
+                            let active_vertex = match &self.gesture {
+                                Some(Gesture::Vertex(g))
+                                    if g.canvas == self.active && g.obj_id == id =>
+                                {
+                                    Some(g.vertex)
+                                }
+                                _ => hover_vertex,
+                            };
+                            for (i, p) in pts.iter().enumerate() {
+                                ui.vertices.push(VertexVisual {
+                                    position: obj.local_to_world(*p),
+                                    active: active_vertex == Some(i),
+                                });
+                            }
+                        }
                     }
                 }
             }
@@ -5334,6 +5623,32 @@ impl Engine {
                 }
             }
             _ => {}
+        }
+
+        // In-progress freeform corners: small dots show where each click
+        // landed; the first corner lights up when the cursor can close there.
+        if let Some(Gesture::Freeform(g)) = &self.gesture {
+            if g.canvas == self.active {
+                if g.dragging {
+                    if let Some(first) = g.points.first() {
+                        ui.vertices.push(VertexVisual {
+                            position: *first,
+                            active: false,
+                        });
+                    }
+                } else {
+                    let snap_close = g.points.len() >= 3
+                        && g.points.first().is_some_and(|first| {
+                            g.hover.distance(*first) <= FREEFORM_CLOSE_SNAP_PX / z
+                        });
+                    for (i, p) in g.points.iter().enumerate() {
+                        ui.vertices.push(VertexVisual {
+                            position: *p,
+                            active: snap_close && i == 0,
+                        });
+                    }
+                }
+            }
         }
 
         if self.effective_tool() == ToolKind::Eraser && self.gesture.is_none() {
@@ -5900,9 +6215,24 @@ fn make_stroke_object(
     )
 }
 
+/// Corners of a user-drawn freeform shape (not catalogue shapes that also
+/// happen to store a `Freeform` point list).
+fn freeform_vertices(obj: &Object) -> Option<&[Point]> {
+    match &obj.geometry {
+        ObjectGeometry::Shape(sd) if sd.kind == ShapeKind::Freeform => match &sd.geometry {
+            ShapeGeometry::Freeform(pts) => Some(pts),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Freeform shapes expose individual corner handles, so their overlapping
+/// bounding-box corner handles are omitted; edge-mid handles and rotate stay.
 fn resize_handle_points(obj: &Object) -> Vec<(Handle, Point)> {
     let b = obj.local_bounds();
     let c = b.center();
+    let is_freeform = freeform_vertices(obj).is_some();
     let local = [
         (Handle::TopLeft, Point::new(b.x, b.y)),
         (Handle::Top, Point::new(c.x, b.y)),
@@ -5915,8 +6245,281 @@ fn resize_handle_points(obj: &Object) -> Vec<(Handle, Point)> {
     ];
     local
         .iter()
+        .filter(|(h, _)| {
+            !is_freeform
+                || !matches!(
+                    h,
+                    Handle::TopLeft | Handle::TopRight | Handle::BottomLeft | Handle::BottomRight
+                )
+        })
         .map(|(h, p)| (*h, obj.local_to_world(*p)))
         .collect()
+}
+
+/// Move any object rotation into the freeform vertices so corner dragging can
+/// work directly in canvas coordinates without shifting the rest of the shape.
+fn bake_freeform_rotation(obj: &Object) -> Object {
+    let mut out = obj.clone();
+    if out.rotation != 0.0 {
+        let pivot = out.local_bounds().center();
+        let rotation = out.rotation;
+        if let ObjectGeometry::Shape(sd) = &mut out.geometry {
+            if let ShapeGeometry::Freeform(pts) = &mut sd.geometry {
+                for p in pts.iter_mut() {
+                    *p = rotate_point(*p, pivot, rotation);
+                }
+            }
+        }
+        out.rotation = 0.0;
+    }
+    out
+}
+
+fn move_freeform_vertex(obj_start: &Object, vertex: usize, target: Point) -> Option<Object> {
+    let mut out = obj_start.clone();
+    if let ObjectGeometry::Shape(sd) = &mut out.geometry {
+        if let ShapeGeometry::Freeform(pts) = &mut sd.geometry {
+            let slot = pts.get_mut(vertex)?;
+            if slot.distance(target) <= f32::EPSILON {
+                return None;
+            }
+            *slot = target;
+            return Some(out);
+        }
+    }
+    None
+}
+
+fn delete_freeform_vertex(obj: &Object, vertex: usize) -> Option<Object> {
+    let pts = freeform_vertices(obj)?;
+    if pts.len() <= 3 || vertex >= pts.len() {
+        return None;
+    }
+    let mut out = obj.clone();
+    if let ObjectGeometry::Shape(sd) = &mut out.geometry {
+        if let ShapeGeometry::Freeform(pts) = &mut sd.geometry {
+            pts.remove(vertex);
+        }
+    }
+    Some(out)
+}
+
+/// Insert a corner on the closest freeform edge under `canvas_pt`.
+/// Returns `None` when the click is not near an edge or is on an existing
+/// corner / handle.
+fn insert_freeform_vertex_on_edge(
+    obj: &Object,
+    canvas_pt: Point,
+    max_edge_dist: f32,
+    min_vertex_dist: f32,
+) -> Option<Object> {
+    let pts = freeform_vertices(obj)?;
+    let n = pts.len();
+    if n < 3 {
+        return None;
+    }
+    let local = obj.world_to_local(canvas_pt);
+    if pts.iter().any(|p| p.distance(local) <= min_vertex_dist) {
+        return None;
+    }
+    let mut best: Option<(usize, Point, f32)> = None;
+    for i in 0..n {
+        let a = pts[i];
+        let b = pts[(i + 1) % n];
+        let ab = b.sub(a);
+        let len2 = ab.x * ab.x + ab.y * ab.y;
+        let t = if len2 <= f32::EPSILON {
+            0.0
+        } else {
+            (((local.x - a.x) * ab.x + (local.y - a.y) * ab.y) / len2).clamp(0.0, 1.0)
+        };
+        let proj = Point::new(a.x + ab.x * t, a.y + ab.y * t);
+        let d = local.distance(proj);
+        if d <= max_edge_dist && best.map_or(true, |(_, _, bd)| d < bd) {
+            best = Some((i, proj, d));
+        }
+    }
+    let (segment, proj, _) = best?;
+    let mut out = obj.clone();
+    if let ObjectGeometry::Shape(sd) = &mut out.geometry {
+        if let ShapeGeometry::Freeform(pts) = &mut sd.geometry {
+            pts.insert(segment + 1, proj);
+        }
+    }
+    Some(out)
+}
+
+/// Build the live preview object for an in-progress freeform gesture.
+fn freeform_preview_object(g: &FreeformG, zoom: f32) -> Option<Object> {
+    if g.points.is_empty() {
+        return None;
+    }
+    let z = zoom.max(0.01);
+    let mut pts = g.points.clone();
+    if g.dragging {
+        // Drag sketch: follow the cursor immediately (the smoother lags a
+        // little behind fast movement).
+        if pts
+            .last()
+            .map(|p| p.distance(g.hover) > 0.75 / z)
+            .unwrap_or(false)
+        {
+            pts.push(g.hover);
+        }
+    } else {
+        // Click mode: rubber-band to the hover point, snapping onto the first
+        // corner when the cursor is close enough to close the shape.
+        let close_target = g.points.len() >= 3
+            && g.points
+                .first()
+                .is_some_and(|first| g.hover.distance(*first) <= FREEFORM_CLOSE_SNAP_PX / z);
+        if close_target {
+            let first = g.points[0];
+            if pts.last().map_or(true, |p| p.distance(first) > 0.01) {
+                pts.push(first);
+            }
+        } else if pts
+            .last()
+            .map(|p| p.distance(g.hover) > 1.0 / z)
+            .unwrap_or(true)
+        {
+            pts.push(g.hover);
+        }
+    }
+    Some(Object::new(
+        0,
+        ObjectGeometry::Shape(ShapeData {
+            kind: ShapeKind::Freeform,
+            geometry: ShapeGeometry::Freeform(pts),
+            width: g.style.width,
+            fill: g.style.fill,
+            corner_radius: 0.0,
+        }),
+        g.style.color,
+        g.style.opacity,
+    ))
+}
+
+/// Feed one drag sample into the smoother and rebuild the live outline from
+/// the pre-drag corners plus the smoothed stroke points.
+fn append_freeform_drag_sample(g: &mut FreeformG, cpt: Point, now_ms: f64) {
+    let Some(mut sm) = g.smoother.take() else {
+        return;
+    };
+    if sm.points().len() < FREEFORM_MAX_DRAG_SAMPLES {
+        sm.add_sample(cpt.x, cpt.y, now_ms);
+    }
+    let skip = if g.drag_base.is_empty() { 0 } else { 1 };
+    g.points.clear();
+    g.points.extend_from_slice(&g.drag_base);
+    for sp in sm.points().iter().skip(skip) {
+        let p = sp.point();
+        if g.points.last().map_or(true, |l| l.distance(p) > 0.01) {
+            g.points.push(p);
+        }
+    }
+    g.smoother = Some(sm);
+}
+
+/// Finish any active drag smoother and fold its final points into `g.points`.
+fn flush_freeform_drag(mut g: FreeformG) -> FreeformG {
+    if let Some(sm) = g.smoother.take() {
+        let finished = sm.finish();
+        let skip = if g.drag_base.is_empty() { 0 } else { 1 };
+        g.points.clear();
+        g.points.extend_from_slice(&g.drag_base);
+        for sp in finished.iter().skip(skip) {
+            let p = sp.point();
+            if g.points.last().map_or(true, |l| l.distance(p) > 0.01) {
+                g.points.push(p);
+            }
+        }
+        g.dragged = true;
+    }
+    g.dragging = false;
+    g.pressed = false;
+    g
+}
+
+/// Ramer–Douglas–Peucker simplification for a drag-sketched outline. Keeps the
+/// vertex list compact enough for comfortable corner editing.
+fn simplify_freeform_outline(points: &[Point], zoom: f32) -> Vec<Point> {
+    let z = zoom.max(0.01);
+    let mut pts: Vec<Point> = Vec::with_capacity(points.len());
+    for &p in points {
+        if !p.x.is_finite() || !p.y.is_finite() {
+            continue;
+        }
+        if pts.last().map_or(true, |last| last.distance(p) > 0.01) {
+            pts.push(p);
+        }
+    }
+    if pts.len() <= 3 {
+        return pts;
+    }
+    if pts[0].distance(*pts.last().unwrap()) <= 0.5 / z {
+        pts.pop();
+    }
+    if pts.len() <= 3 {
+        return pts;
+    }
+    let mut eps = 1.4 / z;
+    let mut best = pts.clone();
+    for _ in 0..8 {
+        let indices = rdp_keep_indices(&pts, eps);
+        let kept: Vec<Point> = indices.into_iter().map(|i| pts[i]).collect();
+        best = kept;
+        if best.len() <= FREEFORM_DRAG_MAX_VERTICES {
+            break;
+        }
+        eps *= 1.6;
+    }
+    if best.len() < 3 {
+        // Degenerate (almost straight) drag: keep a minimal valid outline so
+        // the user's stroke is not thrown away.
+        let mut fallback = Vec::with_capacity(3);
+        fallback.push(pts[0]);
+        if pts.len() >= 3 {
+            fallback.push(pts[pts.len() / 2]);
+        }
+        let last = *pts.last().unwrap();
+        if fallback.last().map_or(true, |p| p.distance(last) > 0.01) {
+            fallback.push(last);
+        }
+        best = fallback;
+    }
+    best
+}
+
+fn rdp_keep_indices(points: &[Point], epsilon: f32) -> Vec<usize> {
+    let n = points.len();
+    if n <= 2 {
+        return (0..n).collect();
+    }
+    let mut keep = vec![false; n];
+    keep[0] = true;
+    keep[n - 1] = true;
+    let mut stack: Vec<(usize, usize)> = vec![(0, n - 1)];
+    while let Some((a, b)) = stack.pop() {
+        if b <= a + 1 {
+            continue;
+        }
+        let mut best_d = -1.0f32;
+        let mut best_i = a;
+        for i in (a + 1)..b {
+            let d = distance_point_segment(points[i], points[a], points[b]);
+            if d > best_d {
+                best_d = d;
+                best_i = i;
+            }
+        }
+        if best_d > epsilon {
+            keep[best_i] = true;
+            stack.push((a, best_i));
+            stack.push((best_i, b));
+        }
+    }
+    (0..n).filter(|&i| keep[i]).collect()
 }
 
 fn rotate_handle_position(obj: &Object, zoom: f32) -> Point {
@@ -6685,6 +7288,9 @@ fn selection_pixel_dirty(ui: &SelectionVisual, ctx: &RenderCtx, w: u32, h: u32) 
     }
     for (_, p) in &ui.handles {
         add_point(*p, 16.0);
+    }
+    for v in &ui.vertices {
+        add_point(v.position, 16.0);
     }
     if let Some(p) = ui.rotate_handle {
         add_point(p, 18.0);

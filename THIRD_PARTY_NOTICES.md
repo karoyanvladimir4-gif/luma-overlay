@@ -2,7 +2,7 @@
 
 Luma Overlay is distributed under the MIT License (see `LICENSE`). It is built with the Rust packages listed below. Each package remains under its own license; this file reproduces the full license texts and package copyright notices and identifies the licenses and upstream sources.
 
-Generated from Cargo.lock/cargo metadata on 2026-12-23: 422 third-party packages.
+Generated from Cargo.lock/cargo metadata on 2026-12-29: 422 third-party packages.
 
 ## Bundled fonts
 

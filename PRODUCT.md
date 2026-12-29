@@ -41,7 +41,7 @@ Product name: Luma Overlay. Local-first, precise, calm, quietly crafted. Avoid g
 
 ## Evidence on Hand
 
-Existing UI source, localization catalogues (880 keys per language), screenshots in `docs/screenshots/`, UI contracts in `ui/tests/`, and the audit scripts under `scripts/`.
+Existing UI source, localization catalogues (969 keys per language), screenshots in `docs/screenshots/`, UI contracts in `ui/tests/`, and the audit scripts under `scripts/`.
 
 ## Product Principles
 
