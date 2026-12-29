@@ -388,11 +388,11 @@ Veil — пиксели с альфой 1/255: визуально невидим
 ### 17.6. UI Draft Light и локализация
 
 - Новый визуальный мир Draft Light (`DESIGN.md`): минеральный холст, фарфоровые листы, хвойная боковая панель и hero, лаймовые регистрационные метки, self-hosted шрифты Unbounded и Golos Text (SIL OFL 1.1, `ui/fonts/`). Все 11 страниц, мастер, Command Palette, модальные окна и тосты переведены на новую систему; светлая/тёмная/system/custom темы, WCAG-контраст акцента и reduced-motion.
-- Каталог локалей вырос до **896 ключей** в каждом из 13 языков; добавлены переводы серверных сообщений Rust и шаблонов `BACKEND_PATTERNS`, проверка `scripts/audit-i18n.cjs` (паритет ключей/плейсхолдеров/HTML-тегов, отсутствие битых символов) выполняется в CI.
+- Каталог локалей вырос до **933 ключей** в каждом из 13 языков; добавлены переводы серверных сообщений Rust и шаблонов `BACKEND_PATTERNS`, проверка `scripts/audit-i18n.cjs` (паритет ключей/плейсхолдеров/HTML-тегов, отсутствие битых символов) выполняется в CI.
 
 ### 17.7. Тесты, бенчмарки и CI
 
-- Добавлены golden-image тесты (`tests/golden.rs`, `tests/golden/*.png`), property/fuzz (`tests/property.rs`, 7 тестов), короткий и длинный soak (`tests/soak.rs`), fault-тесты хранилища, расширенные unit-тесты кэша/dirty/spatial/памяти/планшета; всего 488 проходящих Rust-тестов и 1 `ignored` (длинный soak).
+- Добавлены golden-image тесты (`tests/golden.rs`, `tests/golden/*.png`), property/fuzz (`tests/property.rs`, 7 тестов), короткий и длинный soak (`tests/soak.rs`), fault-тесты хранилища, расширенные unit-тесты кэша/dirty/spatial/памяти/планшета; всего 498 проходящих Rust-тестов и 1 `ignored` (длинный soak).
 - `benches/core_bench.rs` + `benchmarks/baseline.json` + `scripts/bench-check.cjs`: CI-гейт падает при регрессии медианы более 20 % по 10 метрикам (dirty-swizzle, cache-hit, long-stroke, JPEG и др.).
 - `docs/HARDWARE_MATRIX.md` и `docs/RELEASE_CHECKLIST.md` фиксируют обязательные ручные проверки; `scripts/e2e-smoke.cjs`, `scripts/measure-handles.cjs`, `scripts/audit-ui.cjs` проверяют реальный WebView2, ресурсы и UI.
 

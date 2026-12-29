@@ -20,6 +20,9 @@
   "render.long_stroke 10k points 1080p": {
     "median_us": 10851.3
   },
+  "export.unpremultiply 1080p": {
+    "median_us": 5253.9
+  },
   "export.render_and_encode 1080p PNG": {
     "median_us": 33961
   },

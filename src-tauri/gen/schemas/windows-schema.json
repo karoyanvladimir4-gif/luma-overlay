@@ -165,6 +165,12 @@
           "markdownDescription": "Enables the copy_clipboard command without any pre-configured scope."
         },
         {
+          "description": "Enables the copy_region_to_clipboard command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-copy-region-to-clipboard",
+          "markdownDescription": "Enables the copy_region_to_clipboard command without any pre-configured scope."
+        },
+        {
           "description": "Enables the create_dsl_shapes command without any pre-configured scope.",
           "type": "string",
           "const": "allow-create-dsl-shapes",
@@ -195,6 +201,12 @@
           "markdownDescription": "Enables the export_preview command without any pre-configured scope."
         },
         {
+          "description": "Enables the export_settings_profile command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-export-settings-profile",
+          "markdownDescription": "Enables the export_settings_profile command without any pre-configured scope."
+        },
+        {
           "description": "Enables the get_diagnostics command without any pre-configured scope.",
           "type": "string",
           "const": "allow-get-diagnostics",
@@ -223,6 +235,12 @@
           "type": "string",
           "const": "allow-hotkey-reports",
           "markdownDescription": "Enables the hotkey_reports command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the import_settings_profile command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-import-settings-profile",
+          "markdownDescription": "Enables the import_settings_profile command without any pre-configured scope."
         },
         {
           "description": "Enables the insert_shape command without any pre-configured scope.",
@@ -273,6 +291,12 @@
           "markdownDescription": "Enables the overlay_action command without any pre-configured scope."
         },
         {
+          "description": "Enables the pick_file command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-pick-file",
+          "markdownDescription": "Enables the pick_file command without any pre-configured scope."
+        },
+        {
           "description": "Enables the pick_folder command without any pre-configured scope.",
           "type": "string",
           "const": "allow-pick-folder",
@@ -289,6 +313,12 @@
           "type": "string",
           "const": "allow-reset-hotkeys-to-defaults",
           "markdownDescription": "Enables the reset_hotkeys_to_defaults command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the reset_settings_section command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-reset-settings-section",
+          "markdownDescription": "Enables the reset_settings_section command without any pre-configured scope."
         },
         {
           "description": "Enables the restore_recovery command without any pre-configured scope.",
@@ -405,6 +435,12 @@
           "markdownDescription": "Denies the copy_clipboard command without any pre-configured scope."
         },
         {
+          "description": "Denies the copy_region_to_clipboard command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-copy-region-to-clipboard",
+          "markdownDescription": "Denies the copy_region_to_clipboard command without any pre-configured scope."
+        },
+        {
           "description": "Denies the create_dsl_shapes command without any pre-configured scope.",
           "type": "string",
           "const": "deny-create-dsl-shapes",
@@ -435,6 +471,12 @@
           "markdownDescription": "Denies the export_preview command without any pre-configured scope."
         },
         {
+          "description": "Denies the export_settings_profile command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-export-settings-profile",
+          "markdownDescription": "Denies the export_settings_profile command without any pre-configured scope."
+        },
+        {
           "description": "Denies the get_diagnostics command without any pre-configured scope.",
           "type": "string",
           "const": "deny-get-diagnostics",
@@ -463,6 +505,12 @@
           "type": "string",
           "const": "deny-hotkey-reports",
           "markdownDescription": "Denies the hotkey_reports command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the import_settings_profile command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-import-settings-profile",
+          "markdownDescription": "Denies the import_settings_profile command without any pre-configured scope."
         },
         {
           "description": "Denies the insert_shape command without any pre-configured scope.",
@@ -513,6 +561,12 @@
           "markdownDescription": "Denies the overlay_action command without any pre-configured scope."
         },
         {
+          "description": "Denies the pick_file command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-pick-file",
+          "markdownDescription": "Denies the pick_file command without any pre-configured scope."
+        },
+        {
           "description": "Denies the pick_folder command without any pre-configured scope.",
           "type": "string",
           "const": "deny-pick-folder",
@@ -529,6 +583,12 @@
           "type": "string",
           "const": "deny-reset-hotkeys-to-defaults",
           "markdownDescription": "Denies the reset_hotkeys_to_defaults command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the reset_settings_section command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-reset-settings-section",
+          "markdownDescription": "Denies the reset_settings_section command without any pre-configured scope."
         },
         {
           "description": "Denies the restore_recovery command without any pre-configured scope.",

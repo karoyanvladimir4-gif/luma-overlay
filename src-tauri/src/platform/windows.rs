@@ -33,8 +33,8 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, GetKeyState, SetFocus};
 use windows::Win32::UI::Shell::{
-    FileOpenDialog, IFileOpenDialog, FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS,
-    SIGDN_FILESYSPATH,
+    FileOpenDialog, IFileOpenDialog, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST,
+    FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -560,6 +560,37 @@ pub fn pick_folder(owner: Option<isize>) -> Option<PathBuf> {
             let options = dialog.GetOptions()?;
             dialog
                 .SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST)?;
+            let owner_hwnd = owner.filter(|h| *h != 0).map(|h| hwnd_from_i64(h as i64));
+            dialog.Show(owner_hwnd)?;
+            let item = dialog.GetResult()?;
+            let name = item.GetDisplayName(SIGDN_FILESYSPATH)?;
+            let text = name.to_string().unwrap_or_default();
+            CoTaskMemFree(Some(name.0 as *const c_void));
+            Ok(PathBuf::from(text))
+        })();
+        if com_initialized {
+            CoUninitialize();
+        }
+        match result {
+            Ok(path) if !path.as_os_str().is_empty() => Some(path),
+            Ok(_) => None,
+            Err(_) => None, // cancelled or unavailable
+        }
+    }
+}
+
+/// Show the system Open dialog and return the file the user picked. Used for
+/// importing a settings profile; the caller validates the chosen file.
+pub fn pick_file(owner: Option<isize>) -> Option<PathBuf> {
+    unsafe {
+        let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let com_initialized = hr.is_ok();
+        let result = (|| -> windows::core::Result<PathBuf> {
+            let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL)?;
+            let options = dialog.GetOptions()?;
+            dialog.SetOptions(
+                options | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_FILEMUSTEXIST,
+            )?;
             let owner_hwnd = owner.filter(|h| *h != 0).map(|h| hwnd_from_i64(h as i64));
             dialog.Show(owner_hwnd)?;
             let item = dialog.GetResult()?;

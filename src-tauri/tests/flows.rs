@@ -3372,3 +3372,89 @@ fn shape_gallery_inserts_shapes_and_quick_actions_transform_them() {
         "smoothing should resample the stroke ({before} -> {after})"
     );
 }
+
+#[test]
+fn selection_align_and_distribute_reposition_objects_with_undo() {
+    let mut e = make_engine(ToolKind::Pen);
+    e.insert_shape(ShapeKind::Rectangle, Point::new(100.0, 100.0), 60.0);
+    e.insert_shape(ShapeKind::Rectangle, Point::new(300.0, 200.0), 40.0);
+    e.insert_shape(ShapeKind::Rectangle, Point::new(600.0, 260.0), 80.0);
+    let ids: Vec<u64> = e.desktop.objects.iter().map(|o| o.id).collect();
+    assert_eq!(ids.len(), 3);
+    let before: Vec<luma_overlay_lib::drawing::geometry::Rect> =
+        e.desktop.objects.iter().map(|o| o.world_aabb()).collect();
+
+    // Distribute horizontally: the outer edges stay put and the two inner gaps
+    // become equal.
+    e.desktop.selected = ids.clone();
+    let ev = e.apply_selection_action(SelectionAction::DistributeHorizontal);
+    assert!(has_event(&ev, |x| matches!(
+        x,
+        EngineEvent::DocumentChanged { .. }
+    )));
+    let mut boxes: Vec<_> = e.desktop.objects.iter().map(|o| o.world_aabb()).collect();
+    boxes.sort_by(|a, b| a.x.partial_cmp(&b.x).unwrap());
+    assert!((boxes[0].x - before.iter().map(|b| b.x).fold(f32::INFINITY, f32::min)).abs() < 1e-3);
+    assert!(
+        (boxes[2].right()
+            - before
+                .iter()
+                .map(|b| b.right())
+                .fold(f32::NEG_INFINITY, f32::max))
+        .abs()
+            < 1e-3
+    );
+    let gap1 = boxes[1].x - boxes[0].right();
+    let gap2 = boxes[2].x - boxes[1].right();
+    assert!((gap1 - gap2).abs() < 1e-3, "uneven gaps {gap1} vs {gap2}");
+
+    // Align top: every selected object shares the combined top edge.
+    e.desktop.selected = ids.clone();
+    e.apply_selection_action(SelectionAction::AlignTop);
+    let top = e
+        .desktop
+        .objects
+        .iter()
+        .map(|o| o.world_aabb().y)
+        .fold(f32::INFINITY, f32::min);
+    for o in &e.desktop.objects {
+        assert!((o.world_aabb().y - top).abs() < 1e-3);
+    }
+
+    // Two undo steps restore the original scattered geometry.
+    e.undo();
+    e.undo();
+    let restored: Vec<_> = e.desktop.objects.iter().map(|o| o.world_aabb()).collect();
+    for (a, b) in before.iter().zip(&restored) {
+        assert!((a.x - b.x).abs() < 1e-3 && (a.y - b.y).abs() < 1e-3);
+    }
+
+    // Align left and bottom, then verify they are idempotent (second call adds
+    // no undo step).
+    e.desktop.selected = ids.clone();
+    e.apply_selection_action(SelectionAction::AlignLeft);
+    e.apply_selection_action(SelectionAction::AlignBottom);
+    let lefts: Vec<f32> = e.desktop.objects.iter().map(|o| o.world_aabb().x).collect();
+    let bottoms: Vec<f32> = e
+        .desktop
+        .objects
+        .iter()
+        .map(|o| o.world_aabb().bottom())
+        .collect();
+    assert!(lefts.iter().all(|x| (x - lefts[0]).abs() < 1e-3));
+    assert!(bottoms.iter().all(|y| (y - bottoms[0]).abs() < 1e-3));
+    let depth = e.desktop.history.undo_depth();
+    let ev = e.apply_selection_action(SelectionAction::AlignLeft);
+    assert!(ev.is_empty(), "already aligned selection must be a no-op");
+    assert_eq!(e.desktop.history.undo_depth(), depth);
+
+    // Too few objects: align with one object or distribute with two does nothing.
+    e.desktop.selected = vec![ids[0]];
+    assert!(e
+        .apply_selection_action(SelectionAction::AlignLeft)
+        .is_empty());
+    e.desktop.selected = vec![ids[0], ids[1]];
+    assert!(e
+        .apply_selection_action(SelectionAction::DistributeHorizontal)
+        .is_empty());
+}

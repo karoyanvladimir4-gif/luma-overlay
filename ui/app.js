@@ -862,8 +862,16 @@
   function rowHtml(label, desc, control, opts = {}) {
     return `<div class="row ${opts.className || ""}" data-search-item><div class="row-text"><div class="row-label">${label}${opts.badge || ""}</div>${desc ? `<div class="row-desc">${desc}</div>` : ""}</div><div class="row-control">${control}</div></div>`;
   }
+  // Settings pages that map 1:1 to a backend settings section and can be reset
+  // individually from their header.
+  const RESETTABLE_VIEWS = { general: "general", overlay: "overlay", drawing: "drawing", mouse: "mouse", hotkeys: "hotkeys", appearance: "appearance", performance: "performance", export: "export", advanced: "advanced" };
   function pageHead(title, desc, rightHtml = "") {
-    return `<div class="page-head"><div><h1 class="page-title">${title}</h1><div class="page-desc">${desc}</div></div>${rightHtml ? `<div class="page-head-actions">${rightHtml}</div>` : ""}</div>`;
+    const section = RESETTABLE_VIEWS[S.view];
+    const resetBtn = section
+      ? `<button type="button" class="btn ghost sm" data-click="reset-section" data-section="${section}" title="${esc(t("Reset this page to defaults", "Reset this page to defaults"))}">${window.ic("refresh", 14)} ${esc(t("Reset page", "Reset page"))}</button>`
+      : "";
+    const actions = `${resetBtn}${rightHtml}`;
+    return `<div class="page-head"><div><h1 class="page-title">${title}</h1><div class="page-desc">${desc}</div></div>${actions ? `<div class="page-head-actions">${actions}</div>` : ""}</div>`;
   }
   function statusPillHtml() {
     const st = statusInfo();
@@ -1301,6 +1309,17 @@
             <button type="button" class="edit-btn" data-click="selection-action" data-action="send_to_back">${esc(t("Send to back", "Send to back"))}</button>
             <button type="button" class="edit-btn" data-click="cycle-backdrop">${window.ic("layers", 16)} ${esc(tf("Background: {mode}", { mode: backdropLabel(s.overlay.backdrop) }))}</button>
           </div>
+          <div class="section-label" style="margin:14px 0 8px"><span>${esc(t("Align & distribute", "Align & distribute"))}</span><span class="label-actions">${esc(t("Select two or more objects first", "Select two or more objects first"))}</span></div>
+          <div class="edit-grid">
+            <button type="button" class="edit-btn" data-click="selection-action" data-action="align_left">${esc(t("Align left", "Align left"))}</button>
+            <button type="button" class="edit-btn" data-click="selection-action" data-action="align_center">${esc(t("Align centre", "Align centre"))}</button>
+            <button type="button" class="edit-btn" data-click="selection-action" data-action="align_right">${esc(t("Align right", "Align right"))}</button>
+            <button type="button" class="edit-btn" data-click="selection-action" data-action="align_top">${esc(t("Align top", "Align top"))}</button>
+            <button type="button" class="edit-btn" data-click="selection-action" data-action="align_middle">${esc(t("Align middle", "Align middle"))}</button>
+            <button type="button" class="edit-btn" data-click="selection-action" data-action="align_bottom">${esc(t("Align bottom", "Align bottom"))}</button>
+            <button type="button" class="edit-btn" data-click="selection-action" data-action="distribute_horizontal">${esc(t("Distribute horizontally", "Distribute horizontally"))}</button>
+            <button type="button" class="edit-btn" data-click="selection-action" data-action="distribute_vertical">${esc(t("Distribute vertically", "Distribute vertically"))}</button>
+          </div>
         </div>
       </div>
 
@@ -1726,7 +1745,7 @@
       ${!available ? noteHtml("<b>The global keyboard hook could not be started in this session.</b> Shortcuts are unavailable, but you can still draw with the Start button, the tray icon or the toolbar. Check the logs for details.", "warn", "warning") : ""}
       <div class="card top-switch-card" data-search-item>
         <div class="row-text"><div class="row-label">Enable global hotkeys</div><div class="row-desc">When off, Luma ignores every shortcut and lets all keys reach the foreground app. Defaults are restored with “Reset to defaults”.</div></div>
-        <div class="row-control">${switchHtml("hotkeys.enabled", hk.enabled)}<button type="button" class="btn" data-click="reset-hotkeys">${window.ic("refresh", 15)} ${esc(t("Reset to defaults", "Reset to defaults"))}</button></div>
+        <div class="row-control">${switchHtml("hotkeys.enabled", hk.enabled)}<button type="button" class="btn" data-click="open-cheatsheet">${window.ic("keyboard", 15)} ${esc(t("Shortcut cheat sheet", "Shortcut cheat sheet"))}</button><button type="button" class="btn" data-click="reset-hotkeys">${window.ic("refresh", 15)} ${esc(t("Reset to defaults", "Reset to defaults"))}</button></div>
       </div>
       ${rowHtml("Caps Lock behaviour", "When Caps Lock is used as a shortcut: Intercept swallows the key so the LED and typing state never change. Pass through still toggles Caps Lock normally while triggering the shortcut.", segHtml("hotkeys.capslock_behavior", hk.capslock_behavior, [{ value: "intercept", label: "Intercept" }, { value: "passthrough", label: "Pass through" }]), { badge: `<span class="badge">${esc(tf("{mode} mode active · {chord}", { mode: t(MOD_LABELS[mode], MOD_LABELS[mode]), chord: activeHotkeyChord() || t("no shortcut", "no shortcut") }))}</span>` })}
       ${noteHtml("Shortcuts marked <b>Global</b> work even when Luma is in the background. All other shortcuts only fire while the overlay is visible, and they are suspended while you are typing text in the overlay so nothing interferes with the keyboard.", "", "info")}
@@ -1956,19 +1975,24 @@
   // -------------------------------------------------------------------------
   // VIEW: Export
   // -------------------------------------------------------------------------
+  function exportFormatMeta(e) {
+    if (e.format === "jpeg") return tf("JPEG · quality {quality}", { quality: e.jpeg_quality });
+    if (e.format === "bmp") return t("BMP · opaque", "BMP · opaque");
+    return t(e.transparent_background ? "PNG · transparent" : "PNG · matte", e.transparent_background ? "PNG · transparent" : "PNG · matte");
+  }
   function renderExport() {
     const e = S.settings.export;
     const scopeOpts = [{ value: "all_displays", label: "All displays" }, { value: "selected_region", label: "Selected region" }, { value: "panel_content", label: "Panel content" }];
-    const fmtOpts = [{ value: "png", label: "PNG" }, { value: "jpeg", label: "JPEG" }];
+    const fmtOpts = [{ value: "png", label: "PNG" }, { value: "jpeg", label: "JPEG" }, { value: "bmp", label: "BMP" }];
     const scalePresets = [0.5, 1, 2, 4];
     const reg = e.region;
     const selecting = S.runtime?.region_selecting;
     const preview = S.preview;
     const last = S.lastExport || null;
     const isJpeg = e.format === "jpeg";
-    const formatMeta = isJpeg
-      ? tf("JPEG · quality {quality}", { quality: e.jpeg_quality })
-      : t(e.transparent_background ? "PNG · transparent" : "PNG · matte", e.transparent_background ? "PNG · transparent" : "PNG · matte");
+    const isPng = e.format === "png";
+    const opaque = !isPng;
+    const formatMeta = exportFormatMeta(e);
     const scaleMeta = tf("{scale}× physical pixels", { scale: e.scale });
     // The preview <img> is created and filled via DOM (updatePreviewDom) so
     // its data URL never passes through HTML string interpolation (UI-25).
@@ -1978,7 +2002,7 @@
       <div class="export-layout">
         <div>
           <div class="card">
-            ${rowHtml("Format", "PNG keeps a transparent background for overlaying on slides or documents. JPEG is always opaque and uses the matte colour below.", segHtml("export.format", e.format, fmtOpts), { className: "stack" })}
+            ${rowHtml("Format", "PNG keeps a transparent background, JPEG is compact and BMP is lossless. JPEG and BMP are always opaque and use the matte colour below.", segHtml("export.format", e.format, fmtOpts), { className: "stack" })}
             ${rowHtml("What to export", "All displays exports the full virtual desktop. Selected region crops to a rectangle you pick on screen. Panel content exports the floating panel's canvas.", segHtml("export.scope", e.scope, scopeOpts), { className: "stack" })}
             ${e.scope === "selected_region" ? `<div class="row stack">
               <div class="row-text"><div class="row-label">${esc(t("Region", "Region"))} <span class="badge">${esc(t("Desktop canvas px", "Desktop canvas px"))}</span></div><div class="row-desc">${reg ? `X ${Math.round(reg.x)} · Y ${Math.round(reg.y)} · ${Math.round(reg.width)} × ${Math.round(reg.height)} px` : esc(t("No region chosen yet. Drag a rectangle on screen, or type the coordinates.", "No region chosen yet. Drag a rectangle on screen, or type the coordinates."))}</div></div>
@@ -1993,16 +2017,20 @@
             </div>` : ""}
             ${rowHtml("Resolution", "Scales the output pixels. 1× matches your physical screen pixels; 2× doubles both dimensions for print and Retina-sharp slides.", `<div class="row-control">${segHtml("export.scale", e.scale, scalePresets.map((v) => ({ value: v, label: v + "×" })))}<div class="input-group"><input class="input num" type="number" data-set="export.scale" data-type="float" min="0.25" max="4" step="0.25" value="${e.scale}">×</div></div>`, { className: "stack" })}
             ${isJpeg ? rowHtml("JPEG quality", "Higher quality keeps edges crisp at the cost of a larger file.", rangeHtml("export.jpeg_quality", { min: 40, max: 100, step: 1, suffix: "%", width: 220 }), { className: "stack" }) : ""}
-            ${rowHtml("Transparent background", isJpeg ? "JPEG has no alpha channel. Every pixel is composited over the matte colour." : "Leave the background clear. Turn off to fill it with the matte colour below.", `<div class="row-control">${switchHtml("export.transparent_background", isJpeg ? false : e.transparent_background, isJpeg ? "disabled" : "")}<span class="opt-label">Matte</span>${colorFieldHtml("export.matte_color", t("Matte colour", "Matte colour"))}</div>`, { className: "stack" })}
+            ${isPng ? rowHtml("PNG resolution", "Physical print resolution stored in the PNG metadata. It does not change the pixel dimensions.", segHtml("export.png_dpi", e.png_dpi, [{ value: 0, label: t("Off", "Off") }, { value: 72, label: "72" }, { value: 96, label: "96" }, { value: 150, label: "150" }, { value: 300, label: "300" }, { value: 600, label: "600" }]), { className: "stack" }) : ""}
+            ${rowHtml("Transparent background", opaque ? "This format has no alpha channel. Every pixel is composited over the matte colour." : "Leave the background clear. Turn off to fill it with the matte colour below.", `<div class="row-control">${switchHtml("export.transparent_background", opaque ? false : e.transparent_background, opaque ? "disabled" : "")}<span class="opt-label">Matte</span>${colorFieldHtml("export.matte_color", t("Matte colour", "Matte colour"))}</div>`, { className: "stack" })}
           </div>
           <div class="card">
-            ${rowHtml("Save to folder", "Exports are named Luma-YYYYMMDD-HHMMSS automatically. Leave empty to use Pictures\\Luma Overlay.", `<div class="row-control" style="gap:6px;width:100%"><input class="input" id="export-dir" style="flex:1;min-width:160px" type="text" data-set="export.directory" data-type="string" placeholder="${esc(S.boot.diagnostics.paths.default_export_dir)}" value="${esc(e.directory)}" spellcheck="false"><button type="button" class="btn" data-click="pick-folder">${window.ic("folder", 15)} Browse…</button><button type="button" class="btn ghost sm" data-click="default-folder">Default</button></div>`, { className: "stack" })}
+            ${rowHtml("File name template", "Tokens: {date}, {time}, {datetime}, {format}, {width}, {height}, {scale}. Leave the extension out — Luma adds it, strips forbidden characters and renames on collision.", `<input class="input" type="text" data-set="export.filename_template" data-type="string" maxlength="96" value="${esc(e.filename_template)}" spellcheck="false" style="width:100%">`, { className: "stack" })}
+            ${rowHtml("Date subfolders", "Put exports into a YEAR/YEAR-MM-DD subfolder so long sessions stay organised.", switchHtml("export.date_subfolders", e.date_subfolders))}
+            ${rowHtml("Save to folder", "Leave empty to use Pictures\\Luma Overlay. The file name follows the template above and never overwrites an existing file.", `<div class="row-control" style="gap:6px;width:100%"><input class="input" id="export-dir" style="flex:1;min-width:160px" type="text" data-set="export.directory" data-type="string" placeholder="${esc(S.boot.diagnostics.paths.default_export_dir)}" value="${esc(e.directory)}" spellcheck="false"><button type="button" class="btn" data-click="pick-folder">${window.ic("folder", 15)} Browse…</button><button type="button" class="btn ghost sm" data-click="default-folder">Default</button></div>`, { className: "stack" })}
             ${rowHtml("Reveal in Explorer after export", "Open File Explorer with the new image selected as soon as it is written.", switchHtml("export.open_folder_after_export", e.open_folder_after_export))}
             <div class="card-head" style="padding-top:14px"><div class="card-title" style="font-size:13px">${esc(t("Quick export hotkey", "Quick export hotkey"))}</div><div class="card-sub">${quickExportHelpHtml()}</div></div>
           </div>
           <div class="btn-row" style="padding:2px 2px 0" id="export-actions">
-            <button type="button" class="btn primary lg" data-click="export" ${S.exporting ? "disabled" : ""}>${S.exporting ? `<span class="spinner"></span> ${esc(t("Exporting…", "Exporting…"))}` : `${window.ic("export", 18)} ${esc(t(e.format === "png" ? "Export PNG" : "Export JPEG"))}`}</button>
+            <button type="button" class="btn primary lg" data-click="export" ${S.exporting ? "disabled" : ""}>${S.exporting ? `<span class="spinner"></span> ${esc(t("Exporting…", "Exporting…"))}` : `${window.ic("export", 18)} ${esc(t(e.format === "png" ? "Export PNG" : e.format === "jpeg" ? "Export JPEG" : "Export BMP"))}`}</button>
             <button type="button" class="btn lg" data-click="copy-canvas">${window.ic("copy", 17)} ${esc(t("Copy image to clipboard", "Copy image to clipboard"))}</button>
+            <button type="button" class="btn lg" data-click="copy-region">${window.ic("screenshot", 17)} ${esc(t("Copy region to clipboard", "Copy region to clipboard"))}</button>
             ${last ? `<button type="button" class="btn lg" data-click="reveal" data-path="${esc(last.path)}">${window.ic("folder", 17)} ${esc(t("Show in folder", "Show in folder"))}</button>` : ""}
           </div>
           ${S.exportError ? `<div class="note warn" style="margin:12px 0 0">${window.ic("warning", 16)}<div>${esc(S.exportError)}</div></div>` : ""}
@@ -2067,7 +2095,6 @@
     const stage = $("#pv-stage");
     if (!stage) return;
     const e = S.settings.export;
-    const isJpeg = e.format === "jpeg";
     const preview = S.preview;
     stage.textContent = "";
     const addEmpty = (text) => {
@@ -2114,9 +2141,7 @@
     }
     const d = $("#pv-dims"); if (d) d.textContent = preview ? tf("{w} × {h} px", { w: preview.export_width, h: preview.export_height }) : "—";
     const sz = $("#pv-size"); if (sz) sz.textContent = preview ? formatBytes(preview.estimated_bytes) : "—";
-    const fmtMeta = isJpeg
-      ? tf("JPEG · quality {quality}", { quality: e.jpeg_quality })
-      : t(e.transparent_background ? "PNG · transparent" : "PNG · matte", e.transparent_background ? "PNG · transparent" : "PNG · matte");
+    const fmtMeta = exportFormatMeta(e);
     const f = $("#pv-format"); if (f) f.textContent = fmtMeta;
     const sc = $("#pv-scale"); if (sc) sc.textContent = tf("{scale}× physical pixels", { scale: e.scale });
     const btn = $("#pv-refresh");
@@ -2221,6 +2246,10 @@
           <div class="row-control"><button type="button" class="btn primary" data-click="run-selfcheck" ${S.selfChecking ? "disabled" : ""}>${S.selfChecking ? '<span class="spinner"></span>' : window.ic("gauge", 15)} ${esc(t("selfcheck.run", "Run self-check"))}</button></div>
         </div>
         ${S.selfcheck ? renderSelfCheckReport(S.selfcheck) : ""}
+      </div>
+      <div class="section-label">${esc(t("Settings profile", "Settings profile"))}</div>
+      <div class="card">
+        ${rowHtml("Settings profile", "Save every preference into a JSON profile and load it on another PC, or import a colleague's setup. Drawings and exported files are not included.", `<div class="row-control"><button type="button" class="btn" data-click="export-profile">${window.ic("download", 15)} ${esc(t("Export profile…", "Export profile…"))}</button><button type="button" class="btn" data-click="import-profile">${window.ic("folder", 15)} ${esc(t("Import profile…", "Import profile…"))}</button></div>`, { className: "stack" })}
       </div>
       <div class="section-label">Reset</div>
       <div class="card">
@@ -2510,6 +2539,14 @@
     add("act:copy-canvas", gAct, t("Copy image to clipboard", "Copy image to clipboard"), "Ctrl+Shift+C", () => copyCanvasImage());
     add("act:shapes", gAct, t("Insert shape…", "Insert shape…"), "", () => openShapesModal());
     add("act:straighten", gAct, t("Straighten", "Straighten"), "", () => runSelectionAction("straighten"));
+    add("act:copy-region", gAct, t("Copy region to clipboard", "Copy region to clipboard"), "", () => invoke("copy_region_to_clipboard"));
+    ["align_left", "align_center", "align_right", "align_top", "align_middle", "align_bottom", "distribute_horizontal", "distribute_vertical"].forEach((action) => {
+      const label = SELECTION_ACTION_LABELS[action];
+      add("act:" + action, gAct, t(label, label), "", () => runSelectionAction(action));
+    });
+    add("act:cheatsheet", gAct, t("Shortcut cheat sheet", "Shortcut cheat sheet"), "", () => openCheatsheetModal());
+    add("act:export-profile", gAct, t("Export profile…", "Export profile…"), "", () => exportSettingsProfile());
+    add("act:import-profile", gAct, t("Import profile…", "Import profile…"), "", () => importSettingsProfile());
     add("act:backdrop", gAct, t("Cycle background mode", "Cycle background mode"), "", () => cycleBackdrop());
     add("act:selfcheck", gAct, t("palette.act_selfcheck", "Run self-check"), "", () => runSelfCheck(true));
     add("act:save-session", gAct, t("palette.act_save_session", "Save session"), "", () => saveSessionNow());
@@ -2966,6 +3003,30 @@ Options: #RGB/#RRGGBB colour, w=width, fill, r=corner radius</pre>
         }
         case "selection-action": {
           await runSelectionAction(el.dataset.action);
+          break;
+        }
+        case "copy-region": {
+          await invoke("copy_region_to_clipboard");
+          break;
+        }
+        case "reset-section": {
+          await resetSettingsSection(el.dataset.section);
+          break;
+        }
+        case "export-profile": {
+          await exportSettingsProfile();
+          break;
+        }
+        case "import-profile": {
+          await importSettingsProfile();
+          break;
+        }
+        case "open-cheatsheet": {
+          openCheatsheetModal();
+          break;
+        }
+        case "print-cheatsheet": {
+          window.print();
           break;
         }
         case "cycle-backdrop": {
@@ -3437,15 +3498,111 @@ Options: #RGB/#RRGGBB colour, w=width, fill, r=corner radius</pre>
     straighten: "Straighten", close_shape: "Close shape", smooth: "Smooth stroke",
     regularize: "Regularize", round_corners: "Round corners",
     bring_to_front: "Bring to front", send_to_back: "Send to back",
+    align_left: "Align left", align_center: "Align centre", align_right: "Align right",
+    align_top: "Align top", align_middle: "Align middle", align_bottom: "Align bottom",
+    distribute_horizontal: "Distribute horizontally", distribute_vertical: "Distribute vertically",
   };
+  const ALIGN_ACTIONS = new Set(["align_left", "align_center", "align_right", "align_top", "align_middle", "align_bottom"]);
+  const DISTRIBUTE_ACTIONS = new Set(["distribute_horizontal", "distribute_vertical"]);
   async function runSelectionAction(action) {
     const label = t(SELECTION_ACTION_LABELS[action] || action, SELECTION_ACTION_LABELS[action] || action);
+    const sel = (S.runtime && S.runtime.selection_count) || 0;
+    if (ALIGN_ACTIONS.has(action) && sel === 1) {
+      toast(t("Select two or more objects first", "Select two or more objects first"), null, "warn");
+      return;
+    }
+    if (DISTRIBUTE_ACTIONS.has(action) && (sel === 1 || sel === 2)) {
+      toast(t("Select three or more objects first", "Select three or more objects first"), null, "warn");
+      return;
+    }
     try {
       await invoke("selection_action", { action });
       toast(tf("Applied: {action}", { action: label }));
     } catch (e) {
       toast(String(e?.message || e).replace(/^Error:\s*/, ""), null, "warn");
     }
+  }
+  async function exportSettingsProfile() {
+    try {
+      const folder = await invoke("pick_folder");
+      if (!folder) return;
+      const path = await invoke("export_settings_profile", { folder });
+      const name = String(path).split(/[\\/]/).pop();
+      toast(tf("Settings profile saved: {name}", { name }));
+    } catch (e) {
+      toast(String(e?.message || e).replace(/^Error:\s*/, ""), null, "warn");
+    }
+  }
+  async function importSettingsProfile() {
+    try {
+      const path = await invoke("pick_file");
+      if (!path) return;
+      await settleSaves();
+      const saved = await invoke("import_settings_profile", { path });
+      if (!saved) return;
+      adoptSettings(clone(saved), { clearPending: true });
+      S.lastFromBackend = saved;
+      S.saveRev++;
+      S.validations.clear();
+      S.lastExport = null;
+      S.preview = null;
+      await refreshI18n();
+      applyTheme();
+      applyResponsiveLayout();
+      S.navSig = null;
+      await refreshReports(false);
+      render(true);
+      schedulePreview(100);
+      toast(t("Settings profile imported", "Settings profile imported"));
+    } catch (e) {
+      toast(String(e?.message || e).replace(/^Error:\s*/, ""), null, "warn");
+    }
+  }
+  async function resetSettingsSection(section) {
+    if (!section) return;
+    try {
+      await settleSaves();
+      const saved = await invoke("reset_settings_section", { section });
+      if (!saved) return;
+      adoptSettings(clone(saved), { clearPending: true });
+      S.lastFromBackend = saved;
+      S.saveRev++;
+      S.validations.clear();
+      if (section === "hotkeys") await refreshReports(false);
+      if (section === "general") {
+        await refreshI18n();
+        S.navSig = null;
+      }
+      if (section === "export") {
+        S.preview = null;
+        schedulePreview(100);
+      }
+      applyTheme();
+      applyResponsiveLayout();
+      render(true);
+      toast(tf("Reset: {section}", { section: viewLabel(S.view) }));
+    } catch (e) {
+      toast(String(e?.message || e).replace(/^Error:\s*/, ""), null, "warn");
+    }
+  }
+  function openCheatsheetModal() {
+    const catalog = S.boot.hotkey_catalog || [];
+    const bindings = (S.settings && S.settings.hotkeys && S.settings.hotkeys.bindings) || {};
+    const groups = [];
+    for (const m of catalog) {
+      const chord = bindings[m.id] || "";
+      if (!chord) continue;
+      let g = groups.find((x) => x.name === m.group);
+      if (!g) { g = { name: m.group, items: [] }; groups.push(g); }
+      g.items.push({ label: t(m.label, m.label), chord, global: m.scope === "global" });
+    }
+    const body = groups.map((g) => `<div class="cheat-group"><div class="cheat-group-title">${esc(g.name)}</div><div class="cheat-grid">${g.items.map((it) => `<div class="cheat-row"><span class="cheat-label">${esc(it.label)}${it.global ? ` <span class="badge">${esc(t("Global", "Global"))}</span>` : ""}</span><span class="cheat-keys">${keysHtml(it.chord)}</span></div>`).join("")}</div></div>`).join("");
+    openModal(`<div class="modal wide cheat-modal" role="dialog" aria-modal="true" aria-labelledby="cheat-title">
+      <h2 id="cheat-title">${esc(t("Shortcut cheat sheet", "Shortcut cheat sheet"))}</h2>
+      <p>${esc(t("Every shortcut currently assigned, grouped by action. Print it and keep it next to the keyboard.", "Every shortcut currently assigned, grouped by action. Print it and keep it next to the keyboard."))}</p>
+      <div class="cheat-sheet" id="cheat-sheet">${body || `<p class="muted">${esc(t("No shortcuts are assigned yet.", "No shortcuts are assigned yet."))}</p>`}</div>
+      <div class="modal-actions"><button type="button" class="btn" data-click="print-cheatsheet">${window.ic("download", 15)} ${esc(t("Print", "Print"))}</button><span class="grow"></span><button type="button" class="btn primary" data-click="close-modal">${esc(t("Close", "Close"))}</button></div>
+    </div>`);
   }
   const BACKDROP_PRESETS = ["#FFFFFF", "#F7F1E3", "#E7EFE7", "#E6EEF8", "#F0E2CF", "#2A2A2E"];
   const BACKDROP_ORDER = ["transparent", "dim", "paper", "custom"];

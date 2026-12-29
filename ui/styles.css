@@ -1507,3 +1507,24 @@ html.eff-compact .sidebar-foot { padding-top: 10px; }
   .view { scroll-behavior: auto; }
   .swatch:hover, .btn:active, .lang-card:active, .wizard-mode:active, .chip:active, .choice:hover, .tool-btn:active, .edit-btn:active, .btn:hover, .shape-chip:active { transform: none; }
 }
+
+/* Shortcut cheat sheet modal & print layout */
+.cheat-modal .cheat-sheet { display: grid; grid-template-columns: 1fr 1fr; gap: 14px 22px; max-height: 58vh; overflow: auto; align-items: start; }
+.cheat-group-title { font-size: 12px; font-weight: 700; color: var(--text-2); margin-bottom: 4px; }
+.cheat-grid { display: flex; flex-direction: column; }
+.cheat-modal .cheat-row { border-bottom: 1px dashed var(--border); padding: 6px 0; }
+.cheat-modal .cheat-row:last-child { border-bottom: 0; }
+.cheat-label { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
+.cheat-keys { display: inline-flex; flex-wrap: wrap; gap: 4px; justify-content: flex-end; }
+@media (max-width: 720px) {
+  .cheat-modal .cheat-sheet { grid-template-columns: 1fr; }
+}
+@media print {
+  body * { visibility: hidden !important; }
+  #modal-root, #modal-root * { visibility: visible !important; }
+  #modal-root { position: absolute; inset: 0; background: #fff !important; }
+  #modal-root .modal-backdrop { background: #fff !important; padding: 0 !important; display: block !important; }
+  #modal-root .modal { box-shadow: none !important; border: 0 !important; max-height: none !important; width: 100% !important; max-width: none !important; color: #000 !important; background: #fff !important; }
+  #modal-root .cheat-sheet { display: grid !important; grid-template-columns: 1fr 1fr !important; max-height: none !important; overflow: visible !important; border: 0 !important; background: #fff !important; }
+  #modal-root .modal-actions, #modal-root .modal > p { display: none !important; }
+}

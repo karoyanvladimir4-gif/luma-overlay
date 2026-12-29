@@ -18,7 +18,7 @@ use luma_overlay_lib::drawing::objects::{
 };
 use luma_overlay_lib::drawing::renderer::{render_scene, RenderCtx};
 use luma_overlay_lib::drawing::text::FontStore;
-use luma_overlay_lib::export::{render_and_encode, SceneSnapshot};
+use luma_overlay_lib::export::{render_and_encode, unpremultiply, SceneSnapshot};
 use luma_overlay_lib::overlay::window::{swizzle_rgba_to_bgra, swizzle_rgba_to_bgra_rect};
 use std::sync::Arc;
 use std::time::Instant;
@@ -233,6 +233,25 @@ fn main() {
     bench("render.long_stroke 10k points 1080p", 5, || {
         pixmap.data_mut().fill(0);
         render_scene(&mut pixmap, &long_objects, &ctx);
+    });
+
+    // 3b. Premultiplied -> straight RGBA conversion at 1080p (PNG export hot
+    // path). Pixels use varying semi-transparent alpha so the LUT path is
+    // exercised instead of the fully-opaque shortcut.
+    let mut alpha_pix = Pixmap::new(1920, 1080).unwrap();
+    for (i, px) in alpha_pix.data_mut().chunks_exact_mut(4).enumerate() {
+        let a = 32 + (i % 224) as u16;
+        let c0 = (i % 251) as u16;
+        let c1 = (i * 7 % 253) as u16;
+        let c2 = (i * 13 % 257) as u16;
+        px[0] = (c0 * a / 255) as u8;
+        px[1] = (c1 * a / 255) as u8;
+        px[2] = (c2 * a / 255) as u8;
+        px[3] = a as u8;
+    }
+    bench("export.unpremultiply 1080p", 30, || {
+        let out = unpremultiply(&alpha_pix);
+        assert_eq!(out.len(), 1920 * 1080 * 4);
     });
 
     // 4. Export pipeline (render + PNG/JPEG encode at default 1x 1920x1080).

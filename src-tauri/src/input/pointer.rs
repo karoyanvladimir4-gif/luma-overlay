@@ -130,10 +130,15 @@ impl ScreenAccess for GdiScreen {
 }
 
 /// Convert a 32-bit BGRA top-down buffer from GDI into opaque straight RGBA.
+/// Writes into a pre-sized buffer so the per-pixel loop has no capacity checks
+/// or `extend_from_slice` call overhead (screenshots/region copies are large).
 pub fn bgra_to_rgba_opaque(bgra: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(bgra.len());
-    for px in bgra.chunks_exact(4) {
-        out.extend_from_slice(&[px[2], px[1], px[0], 255]);
+    let mut out = vec![0u8; bgra.len()];
+    for (src, dst) in bgra.chunks_exact(4).zip(out.chunks_exact_mut(4)) {
+        dst[0] = src[2];
+        dst[1] = src[1];
+        dst[2] = src[0];
+        dst[3] = 255;
     }
     out
 }

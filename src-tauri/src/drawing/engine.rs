@@ -1829,6 +1829,16 @@ impl Engine {
                     c.objects = picked;
                 }
             }
+            SelectionAction::AlignLeft
+            | SelectionAction::AlignCenter
+            | SelectionAction::AlignRight
+            | SelectionAction::AlignTop
+            | SelectionAction::AlignMiddle
+            | SelectionAction::AlignBottom
+            | SelectionAction::DistributeHorizontal
+            | SelectionAction::DistributeVertical => {
+                changed = align_or_distribute(c, &selected, action);
+            }
             _ => {
                 let mut points_used = canvas_points_used(c);
                 for o in c.objects.iter_mut().filter(|o| selected.contains(&o.id)) {
@@ -5942,6 +5952,22 @@ pub enum SelectionAction {
     RoundCorners,
     BringToFront,
     SendToBack,
+    /// Align two or more selected objects to their combined left edge.
+    AlignLeft,
+    /// Align selected objects to the horizontal centre of their combined bounds.
+    AlignCenter,
+    /// Align selected objects to their combined right edge.
+    AlignRight,
+    /// Align selected objects to their combined top edge.
+    AlignTop,
+    /// Align selected objects to the vertical centre of their combined bounds.
+    AlignMiddle,
+    /// Align selected objects to their combined bottom edge.
+    AlignBottom,
+    /// Spread three or more selected objects evenly between the outermost edges.
+    DistributeHorizontal,
+    /// Spread three or more selected objects evenly between the topmost and bottommost edges.
+    DistributeVertical,
 }
 
 fn regular_polygon_vertices(
@@ -6263,8 +6289,118 @@ fn transformed_geometry(
             }
             _ => None,
         },
-        SelectionAction::BringToFront | SelectionAction::SendToBack => None,
+        SelectionAction::BringToFront
+        | SelectionAction::SendToBack
+        | SelectionAction::AlignLeft
+        | SelectionAction::AlignCenter
+        | SelectionAction::AlignRight
+        | SelectionAction::AlignTop
+        | SelectionAction::AlignMiddle
+        | SelectionAction::AlignBottom
+        | SelectionAction::DistributeHorizontal
+        | SelectionAction::DistributeVertical => None,
     }
+}
+
+/// Align or distribute selected objects by translating them in place. Returns
+/// how many objects actually moved (0 means the selection was already aligned
+/// or too small, so no undo step is recorded). Align needs 2+ objects,
+/// distribute needs 3+ objects; both use the combined world bounds.
+fn align_or_distribute(
+    c: &mut Canvas,
+    selected: &std::collections::HashSet<u64>,
+    action: SelectionAction,
+) -> usize {
+    let picked: Vec<usize> = c
+        .objects
+        .iter()
+        .enumerate()
+        .filter(|(_, o)| selected.contains(&o.id))
+        .map(|(i, _)| i)
+        .collect();
+    let needed = match action {
+        SelectionAction::DistributeHorizontal | SelectionAction::DistributeVertical => 3,
+        _ => 2,
+    };
+    if picked.len() < needed {
+        return 0;
+    }
+    let bounds: Vec<Rect> = picked.iter().map(|&i| c.objects[i].world_aabb()).collect();
+    let union = bounds.iter().skip(1).fold(bounds[0], |acc, b| acc.union(b));
+    let mut deltas = vec![(0.0f32, 0.0f32); picked.len()];
+    let ucx = union.x + union.w / 2.0;
+    let ucy = union.y + union.h / 2.0;
+    match action {
+        SelectionAction::AlignLeft => {
+            for (d, b) in deltas.iter_mut().zip(&bounds) {
+                d.0 = union.x - b.x;
+            }
+        }
+        SelectionAction::AlignCenter => {
+            for (d, b) in deltas.iter_mut().zip(&bounds) {
+                d.0 = ucx - (b.x + b.w / 2.0);
+            }
+        }
+        SelectionAction::AlignRight => {
+            for (d, b) in deltas.iter_mut().zip(&bounds) {
+                d.0 = (union.x + union.w) - (b.x + b.w);
+            }
+        }
+        SelectionAction::AlignTop => {
+            for (d, b) in deltas.iter_mut().zip(&bounds) {
+                d.1 = union.y - b.y;
+            }
+        }
+        SelectionAction::AlignMiddle => {
+            for (d, b) in deltas.iter_mut().zip(&bounds) {
+                d.1 = ucy - (b.y + b.h / 2.0);
+            }
+        }
+        SelectionAction::AlignBottom => {
+            for (d, b) in deltas.iter_mut().zip(&bounds) {
+                d.1 = (union.y + union.h) - (b.y + b.h);
+            }
+        }
+        SelectionAction::DistributeHorizontal => {
+            let mut order: Vec<usize> = (0..bounds.len()).collect();
+            order.sort_by(|&a, &b| {
+                (bounds[a].x + bounds[a].w / 2.0)
+                    .partial_cmp(&(bounds[b].x + bounds[b].w / 2.0))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            let total_w: f32 = order.iter().map(|&i| bounds[i].w).sum();
+            let gap = (union.w - total_w) / (order.len() - 1) as f32;
+            let mut cursor = union.x;
+            for &idx in &order {
+                deltas[idx].0 = cursor - bounds[idx].x;
+                cursor += bounds[idx].w + gap;
+            }
+        }
+        SelectionAction::DistributeVertical => {
+            let mut order: Vec<usize> = (0..bounds.len()).collect();
+            order.sort_by(|&a, &b| {
+                (bounds[a].y + bounds[a].h / 2.0)
+                    .partial_cmp(&(bounds[b].y + bounds[b].h / 2.0))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            let total_h: f32 = order.iter().map(|&i| bounds[i].h).sum();
+            let gap = (union.h - total_h) / (order.len() - 1) as f32;
+            let mut cursor = union.y;
+            for &idx in &order {
+                deltas[idx].1 = cursor - bounds[idx].y;
+                cursor += bounds[idx].h + gap;
+            }
+        }
+        _ => return 0,
+    }
+    let mut moved = 0usize;
+    for (&idx, &(dx, dy)) in picked.iter().zip(&deltas) {
+        if dx.abs() > 1e-4 || dy.abs() > 1e-4 {
+            c.objects[idx].translate(dx, dy);
+            moved += 1;
+        }
+    }
+    moved
 }
 
 // ---------------------------------------------------------------------------

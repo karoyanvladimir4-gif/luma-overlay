@@ -3,13 +3,17 @@
 //! previews for the UI and saves screenshots. Shared by the UI commands and
 //! the overlay runtime.
 
-use crate::config::settings::{parse_hex_color, ExportFormat, ExportScope, ExportSettings};
+use crate::config::settings::{
+    is_reserved_device_name, parse_hex_color, sanitize_filename_template, ExportFormat,
+    ExportScope, ExportSettings,
+};
 use crate::drawing::engine::ScreenCapture;
 use crate::drawing::geometry::Rect;
 use crate::drawing::objects::Object;
 use crate::drawing::renderer::{render_scene, RenderCtx};
 use crate::drawing::text::FontStore;
 use base64::Engine as _;
+use image::codecs::bmp::BmpEncoder;
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use image::{ExtendedColorType, ImageEncoder};
@@ -71,6 +75,8 @@ pub struct RenderPlan {
     pub matte: [u8; 3],
     pub format: ExportFormat,
     pub jpeg_quality: u8,
+    /// PNG pHYs density in pixels per inch (0 = no pHYs chunk).
+    pub png_dpi: u32,
 }
 
 /// Compute the region, output dimensions and style for an export.
@@ -118,7 +124,7 @@ pub fn plan_export(
         });
     }
     let format = settings.format;
-    // JPEG has no alpha channel; PNG honours the transparency toggle.
+    // JPEG and BMP have no alpha channel; PNG honours the transparency toggle.
     let transparent = settings.transparent_background && format == ExportFormat::Png;
     let matte = parse_hex_color(&settings.matte_color).unwrap_or([255, 255, 255]);
     Ok(RenderPlan {
@@ -131,6 +137,7 @@ pub fn plan_export(
         matte,
         format,
         jpeg_quality: settings.jpeg_quality.clamp(1, 100),
+        png_dpi: settings.png_dpi,
     })
 }
 
@@ -172,31 +179,43 @@ pub fn render_plan(plan: &RenderPlan, fonts: &FontStore) -> Result<Pixmap, Expor
     Ok(pixmap)
 }
 
+/// Build the premultiplied → straight conversion table:
+/// `UNPREMULTIPLY[a][c] = round(c * 255 / a)` clamped to `u8`, 0 for `a == 0`.
+/// Compile-time evaluation turns three integer divisions per pixel into three
+/// table lookups in the hot export path.
+const fn build_unpremultiply_table() -> [[u8; 256]; 256] {
+    let mut table = [[0u8; 256]; 256];
+    let mut a = 1usize;
+    while a < 256 {
+        let mut c = 0usize;
+        while c < 256 {
+            let v = (c * 255 + a / 2) / a;
+            table[a][c] = if v > 255 { 255 } else { v as u8 };
+            c += 1;
+        }
+        a += 1;
+    }
+    table
+}
+
+static UNPREMULTIPLY_LUT: [[u8; 256]; 256] = build_unpremultiply_table();
+
 /// Convert premultiplied RGBA to straight RGBA (transparent background),
 /// reporting allocation failure instead of aborting.
 pub fn try_unpremultiply(pixmap: &Pixmap) -> Result<Vec<u8>, ExportError> {
     let data = pixmap.data();
     let mut out = alloc_zeroed(data.len())?;
-    let mut i = 0usize;
-    for px in data.chunks_exact(4) {
-        let a = px[3];
+    for (px, dst) in data.chunks_exact(4).zip(out.chunks_exact_mut(4)) {
+        let a = px[3] as usize;
         if a == 0 {
-            // Buffer is zero-initialised.
-        } else if a == 255 {
-            out[i] = px[0];
-            out[i + 1] = px[1];
-            out[i + 2] = px[2];
-            out[i + 3] = 255;
-        } else {
-            let r = ((px[0] as u32 * 255 + a as u32 / 2) / a as u32).min(255) as u8;
-            let g = ((px[1] as u32 * 255 + a as u32 / 2) / a as u32).min(255) as u8;
-            let b = ((px[2] as u32 * 255 + a as u32 / 2) / a as u32).min(255) as u8;
-            out[i] = r;
-            out[i + 1] = g;
-            out[i + 2] = b;
-            out[i + 3] = a;
+            // Buffer is zero-initialised; fully transparent pixels stay zero.
+            continue;
         }
-        i += 4;
+        let row = &UNPREMULTIPLY_LUT[a];
+        dst[0] = row[px[0] as usize];
+        dst[1] = row[px[1] as usize];
+        dst[2] = row[px[2] as usize];
+        dst[3] = a as u8;
     }
     Ok(out)
 }
@@ -284,7 +303,7 @@ pub fn encode_plan(pixmap: &Pixmap, plan: &RenderPlan) -> Result<Vec<u8>, Export
             }
             // Release the full-size pixel copy before returning the file bytes.
             drop(rgba);
-            Ok(buf)
+            with_png_density(buf, plan.png_dpi)
         }
         ExportFormat::Jpeg => {
             let rgb = try_composite_over_matte(pixmap, plan.matte)?;
@@ -298,7 +317,75 @@ pub fn encode_plan(pixmap: &Pixmap, plan: &RenderPlan) -> Result<Vec<u8>, Export
             drop(rgb);
             Ok(buf)
         }
+        ExportFormat::Bmp => {
+            // BMP is opaque: composite over the matte colour like JPEG so the
+            // result looks identical in any viewer (including ones that ignore
+            // alpha in 32-bit bitmaps).
+            let rgba = try_composite_rgba_over_matte(pixmap, plan.matte)?;
+            let mut buf = Vec::new();
+            {
+                let mut encoder = BmpEncoder::new(&mut buf);
+                encoder
+                    .encode(&rgba, w, h, ExtendedColorType::Rgba8)
+                    .map_err(|e| ExportError::Encoding(e.to_string()))?;
+            }
+            drop(rgba);
+            Ok(buf)
+        }
     }
+}
+
+/// Pixels-per-metre value for a PNG `pHYs` chunk (1 inch = 0.0254 m).
+pub fn png_pixels_per_meter(dpi: u32) -> u32 {
+    ((dpi as u64 * 3937 + 50) / 100).min(u32::MAX as u64) as u32
+}
+
+/// Standard CRC-32 (IEEE 802.3, polynomial 0xEDB88320) used by PNG chunks.
+fn png_crc32(parts: &[&[u8]]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for part in parts {
+        for &byte in *part {
+            crc ^= byte as u32;
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+    }
+    !crc
+}
+
+/// Insert a `pHYs` chunk right after `IHDR` so viewers and print pipelines see
+/// the intended physical resolution. A zero DPI or an unexpected stream layout
+/// leaves the PNG untouched.
+pub fn with_png_density(png: Vec<u8>, dpi: u32) -> Result<Vec<u8>, ExportError> {
+    const SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    if dpi == 0 {
+        return Ok(png);
+    }
+    // Signature (8) + IHDR length/type (8) + 13 data + CRC (4) = 33 bytes.
+    if png.len() < 33 || png[..8] != SIGNATURE || &png[12..16] != b"IHDR" {
+        return Ok(png);
+    }
+    let ihdr_len = u32::from_be_bytes([png[8], png[9], png[10], png[11]]) as usize;
+    let insert_at = 8 + 4 + 4 + ihdr_len + 4;
+    if insert_at > png.len() {
+        return Ok(png);
+    }
+    let ppm = png_pixels_per_meter(dpi);
+    let mut data = [0u8; 9];
+    data[..4].copy_from_slice(&ppm.to_be_bytes());
+    data[4..8].copy_from_slice(&ppm.to_be_bytes());
+    data[8] = 1; // unit specifier: metre
+    let crc = png_crc32(&[b"pHYs", &data]);
+    let mut out = Vec::with_capacity(png.len() + 21);
+    out.extend_from_slice(&png[..insert_at]);
+    out.extend_from_slice(&9u32.to_be_bytes());
+    out.extend_from_slice(b"pHYs");
+    out.extend_from_slice(&data);
+    out.extend_from_slice(&crc.to_be_bytes());
+    out.extend_from_slice(&png[insert_at..]);
+    Ok(out)
 }
 
 /// Render + encode in one step.
@@ -343,9 +430,10 @@ pub fn preview_export(
     plan.output_width = pw;
     plan.output_height = ph;
     plan.scale = full.scale * preview_scale;
-    // Preview always uses PNG bytes for <img>, but JPEG exports preview over their matte.
+    // Preview always uses PNG bytes for <img>, but opaque formats (JPEG, BMP)
+    // preview over their matte so the user sees the real result.
     plan.format = ExportFormat::Png;
-    if settings.format == ExportFormat::Jpeg {
+    if settings.format != ExportFormat::Png {
         plan.transparent = false;
     }
     let pixmap = render_plan(&plan, &snapshot.fonts)?;
@@ -358,6 +446,7 @@ pub fn preview_export(
     let bytes_per_pixel = match settings.format {
         ExportFormat::Png => 0.9,
         ExportFormat::Jpeg => 0.22 * (settings.jpeg_quality as f32 / 90.0).clamp(0.3, 1.6),
+        ExportFormat::Bmp => 4.0,
     };
     let estimated_bytes =
         (full.output_width as f32 * full.output_height as f32 * bytes_per_pixel) as usize;
@@ -388,21 +477,142 @@ pub fn default_export_directory() -> PathBuf {
         .unwrap_or_else(|| std::env::temp_dir().join("Luma Overlay"))
 }
 
-fn timestamp_slug() -> String {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LocalParts {
+    year: u16,
+    month: u8,
+    day: u8,
+    hour: u8,
+    minute: u8,
+    second: u8,
+}
+
+impl LocalParts {
+    fn date(self) -> String {
+        format!("{:04}{:02}{:02}", self.year, self.month, self.day)
+    }
+
+    fn time(self) -> String {
+        format!("{:02}{:02}{:02}", self.hour, self.minute, self.second)
+    }
+
+    /// `YYYY/MM/DD` style relative folder segments for dated exports.
+    fn folder_segments(self) -> [String; 2] {
+        [
+            format!("{:04}", self.year),
+            format!("{:04}-{:02}-{:02}", self.year, self.month, self.day),
+        ]
+    }
+}
+
+fn local_time_parts() -> LocalParts {
     // Local time via Win32 so file names match the user's clock.
     #[cfg(windows)]
     {
         use windows::Win32::System::SystemInformation::GetLocalTime;
         let st = unsafe { GetLocalTime() };
-        format!(
-            "{:04}{:02}{:02}-{:02}{:02}{:02}",
-            st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond
-        )
+        LocalParts {
+            year: st.wYear,
+            month: st.wMonth as u8,
+            day: st.wDay as u8,
+            hour: st.wHour as u8,
+            minute: st.wMinute as u8,
+            second: st.wSecond as u8,
+        }
     }
     #[cfg(not(windows))]
     {
-        "export".to_string()
+        LocalParts {
+            year: 1970,
+            month: 1,
+            day: 1,
+            hour: 0,
+            minute: 0,
+            second: 0,
+        }
     }
+}
+
+fn timestamp_slug() -> String {
+    let p = local_time_parts();
+    format!("{}-{}", p.date(), p.time())
+}
+
+/// Expand a filename template and make the result a safe Windows file stem.
+///
+/// Supported tokens: `{date}` (`YYYYMMDD`), `{time}` (`HHMMSS`), `{datetime}`
+/// (`YYYYMMDD-HHMMSS`), `{format}` (`png`/`jpg`/`bmp`), `{width}`, `{height}`
+/// and `{scale}` (for example `2x`). Unknown tokens are kept verbatim, while
+/// forbidden characters are stripped and an empty result falls back to
+/// `Luma-<date>-<time>`.
+fn expand_filename_template(
+    template: &str,
+    parts: LocalParts,
+    format: ExportFormat,
+    width: u32,
+    height: u32,
+    scale: f32,
+) -> String {
+    let date = parts.date();
+    let time = parts.time();
+    let datetime = format!("{date}-{time}");
+    let scale_text = {
+        let rounded = (scale * 100.0).round() / 100.0;
+        if (rounded - rounded.round()).abs() < 0.001 {
+            format!("{}x", rounded.round() as i64)
+        } else {
+            format!("{rounded}x")
+        }
+    };
+    let expanded = template
+        .replace("{date}", &date)
+        .replace("{time}", &time)
+        .replace("{datetime}", &datetime)
+        .replace("{format}", format.extension())
+        .replace("{width}", &width.to_string())
+        .replace("{height}", &height.to_string())
+        .replace("{scale}", &scale_text);
+    let cleaned: String = expanded
+        .chars()
+        .filter(|c| {
+            !c.is_control() && !matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+        })
+        .take(160)
+        .collect();
+    let trimmed = cleaned.trim().trim_end_matches(['.', ' ']).trim();
+    let stem = if trimmed.is_empty() {
+        format!("Luma-{datetime}")
+    } else {
+        trimmed.to_string()
+    };
+    if is_reserved_device_name(&stem) {
+        format!("Luma-{stem}")
+    } else {
+        stem
+    }
+}
+
+/// Build the final export stem from the user template (already sanitised in
+/// settings, sanitised again here so direct callers stay safe).
+fn export_stem(
+    settings: &ExportSettings,
+    parts: LocalParts,
+    format: ExportFormat,
+    width: u32,
+    height: u32,
+    scale: f32,
+) -> String {
+    let template = sanitize_filename_template(&settings.filename_template);
+    expand_filename_template(&template, parts, format, width, height, scale)
+}
+
+/// Destination folder for one export, optionally nested in dated subfolders.
+fn dated_export_directory(base: &Path, parts: LocalParts, enabled: bool) -> PathBuf {
+    if !enabled {
+        return base.to_path_buf();
+    }
+    let [year, day] = parts.folder_segments();
+    base.join(year).join(day)
 }
 
 static EXPORT_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -633,13 +843,22 @@ pub fn export_to_file(
     snapshot: &SceneSnapshot,
     settings: &ExportSettings,
 ) -> Result<ExportOutcome, ExportError> {
-    let dir = validate_export_directory(&resolve_export_directory(settings))?;
+    let base_dir = validate_export_directory(&resolve_export_directory(settings))?;
     let (plan, bytes) = render_and_encode(snapshot, settings)?;
-    let ext = match plan.format {
-        ExportFormat::Png => "png",
-        ExportFormat::Jpeg => "jpg",
-    };
-    let stem = format!("Luma-{}", timestamp_slug());
+    let ext = plan.format.extension();
+    let parts = local_time_parts();
+    let stem = export_stem(
+        settings,
+        parts,
+        plan.format,
+        plan.output_width,
+        plan.output_height,
+        plan.scale,
+    );
+    let dir = dated_export_directory(&base_dir, parts, settings.date_subfolders);
+    // Validate the dated subfolder path too (rejects symlinks/junctions that
+    // may already exist below the export root).
+    let dir = validate_export_directory(&dir)?;
     let path = write_unique_export(&dir, &stem, ext, &bytes, MAX_EXPORT_NAME_ATTEMPTS)?;
     info!(path = %path.display(), width = plan.output_width, height = plan.output_height, bytes = bytes.len(), "Export written");
     Ok(ExportOutcome {
@@ -652,10 +871,8 @@ pub fn export_to_file(
 }
 
 /// Save a screenshot capture (straight RGBA, top-down) as PNG.
-pub fn save_screenshot_png(
-    capture: &ScreenCapture,
-    settings: &ExportSettings,
-) -> Result<PathBuf, ExportError> {
+/// Encode a raw screen capture (straight RGBA, top-down) as PNG bytes.
+pub fn encode_screenshot_png(capture: &ScreenCapture) -> Result<Vec<u8>, ExportError> {
     if capture.width == 0
         || capture.height == 0
         || capture.rgba.len() != (capture.width * capture.height * 4) as usize
@@ -675,6 +892,14 @@ pub fn save_screenshot_png(
             ExtendedColorType::Rgba8,
         )
         .map_err(|e| ExportError::Encoding(e.to_string()))?;
+    Ok(buf)
+}
+
+pub fn save_screenshot_png(
+    capture: &ScreenCapture,
+    settings: &ExportSettings,
+) -> Result<PathBuf, ExportError> {
+    let buf = encode_screenshot_png(capture)?;
     let dir = validate_export_directory(&resolve_export_directory(settings))?;
     let stem = format!("Luma-Screenshot-{}", timestamp_slug());
     write_unique_export(&dir, &stem, "png", &buf, MAX_EXPORT_NAME_ATTEMPTS)
@@ -1215,5 +1440,179 @@ mod tests {
         let s = settings();
         let p = preview_export(&snap, &s).unwrap();
         assert!(p.data_url.len() > 100);
+    }
+
+    fn chunk_types(png: &[u8]) -> Vec<(String, usize, usize)> {
+        let mut out = Vec::new();
+        let mut i = 8usize;
+        while i + 12 <= png.len() {
+            let len = u32::from_be_bytes([png[i], png[i + 1], png[i + 2], png[i + 3]]) as usize;
+            let kind = String::from_utf8_lossy(&png[i + 4..i + 8]).to_string();
+            out.push((kind, i + 8, len));
+            i += 12 + len;
+        }
+        out
+    }
+
+    #[test]
+    fn png_export_embeds_phys_density_chunk_only_when_requested() {
+        let snap = sample_snapshot();
+        let mut s = settings();
+        s.scope = ExportScope::PanelContent;
+        s.png_dpi = 300;
+        let (_, bytes) = render_and_encode(&snap, &s).unwrap();
+        let chunks = chunk_types(&bytes);
+        let phys = chunks
+            .iter()
+            .find(|(kind, _, _)| kind == "pHYs")
+            .expect("pHYs chunk must be present");
+        assert_eq!(phys.2, 9);
+        let data = &bytes[phys.1..phys.1 + 9];
+        let ppm = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
+        assert_eq!(ppm, png_pixels_per_meter(300));
+        assert_eq!(ppm, 11811);
+        assert_eq!(
+            ppm,
+            u32::from_be_bytes([data[4], data[5], data[6], data[7]])
+        );
+        assert_eq!(data[8], 1, "unit specifier must be metres");
+        // The chunk is inserted immediately after IHDR and the stream stays decodable.
+        assert_eq!(chunks[0].0, "IHDR");
+        assert_eq!(chunks[1].0, "pHYs");
+        let img = image::load_from_memory(&bytes).unwrap();
+        assert_eq!(img.dimensions(), (400, 300));
+
+        s.png_dpi = 0;
+        let (_, plain) = render_and_encode(&snap, &s).unwrap();
+        assert!(!chunk_types(&plain).iter().any(|(k, _, _)| k == "pHYs"));
+    }
+
+    #[test]
+    fn bmp_export_is_opaque_and_decodable() {
+        let snap = sample_snapshot();
+        let mut s = settings();
+        s.format = ExportFormat::Bmp;
+        s.scope = ExportScope::SelectedRegion;
+        s.region = Some(ExportRegion {
+            x: 0.0,
+            y: 0.0,
+            width: 400.0,
+            height: 300.0,
+        });
+        s.transparent_background = true; // BMP ignores transparency and uses the matte
+        s.matte_color = "#FFFFFF".into();
+        let (plan, bytes) = render_and_encode(&snap, &s).unwrap();
+        assert_eq!(plan.format, ExportFormat::Bmp);
+        assert!(!plan.transparent);
+        assert_eq!(&bytes[..2], b"BM");
+        let img = image::load_from_memory(&bytes).unwrap().to_rgba8();
+        assert_eq!(img.dimensions(), (400, 300));
+        assert_eq!(img.get_pixel(350, 50).0, [255, 255, 255, 255]);
+        assert_eq!(img.get_pixel(200, 180).0, [0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn filename_template_expands_tokens_and_sanitises() {
+        let parts = LocalParts {
+            year: 2026,
+            month: 12,
+            day: 29,
+            hour: 13,
+            minute: 5,
+            second: 9,
+        };
+        assert_eq!(
+            expand_filename_template(
+                "Shot {date}-{time} {format} {width}x{height}@{scale}",
+                parts,
+                ExportFormat::Bmp,
+                1920,
+                1080,
+                2.0
+            ),
+            "Shot 20261229-130509 bmp 1920x1080@2x"
+        );
+        assert_eq!(
+            expand_filename_template("{datetime}", parts, ExportFormat::Png, 1, 1, 1.5),
+            "20261229-130509"
+        );
+        assert_eq!(
+            expand_filename_template("a/b:c*d?e\"f<g>h|i", parts, ExportFormat::Png, 1, 1, 1.0),
+            "abcdefghi"
+        );
+        assert_eq!(
+            expand_filename_template("....", parts, ExportFormat::Png, 1, 1, 1.0),
+            "Luma-20261229-130509"
+        );
+        let reserved = expand_filename_template("CON", parts, ExportFormat::Png, 1, 1, 1.0);
+        assert_eq!(reserved, "Luma-CON");
+        assert!(!is_reserved_device_name(&reserved));
+    }
+
+    #[test]
+    fn dated_export_directory_nests_year_and_day() {
+        let base = Path::new("C:\\exports");
+        let parts = LocalParts {
+            year: 2026,
+            month: 12,
+            day: 29,
+            hour: 0,
+            minute: 0,
+            second: 0,
+        };
+        assert_eq!(
+            dated_export_directory(base, parts, true),
+            base.join("2026").join("2026-12-29")
+        );
+        assert_eq!(dated_export_directory(base, parts, false), base);
+    }
+
+    #[test]
+    fn export_to_file_honours_template_and_date_subfolders() {
+        let dir = tempfile::tempdir().unwrap();
+        let snap = sample_snapshot();
+        let mut s = settings();
+        s.scope = ExportScope::PanelContent;
+        s.format = ExportFormat::Bmp;
+        s.directory = dir.path().to_string_lossy().to_string();
+        s.filename_template = "notes-{format}-{width}".into();
+        s.date_subfolders = true;
+        let outcome = export_to_file(&snap, &s).unwrap();
+        let name = outcome
+            .path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        assert_eq!(name, "notes-bmp-400.bmp");
+        let rel = outcome.path.strip_prefix(dir.path()).unwrap();
+        let comps: Vec<String> = rel
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(comps.len(), 3, "year/day/file: {comps:?}");
+        assert_eq!(comps[0].len(), 4, "year folder");
+        assert!(comps[1].starts_with(&comps[0]));
+        assert_eq!(outcome.format, ExportFormat::Bmp);
+    }
+
+    #[test]
+    fn unpremultiply_lut_matches_reference_formula() {
+        for (a, row) in UNPREMULTIPLY_LUT.iter().enumerate().skip(1) {
+            for (c, &got) in row.iter().enumerate() {
+                let expected = ((c * 255 + a / 2) / a).min(255) as u8;
+                assert_eq!(got, expected, "a={a} c={c}");
+            }
+        }
+        assert!(UNPREMULTIPLY_LUT[0].iter().all(|&v| v == 0));
+        // End-to-end check through try_unpremultiply on a real pixmap.
+        let mut pm = Pixmap::new(2, 1).unwrap();
+        pm.data_mut().copy_from_slice(&[
+            64, 32, 0, 128, // premultiplied half-transparent
+            0, 0, 0, 0, // fully transparent
+        ]);
+        let rgba = try_unpremultiply(&pm).unwrap();
+        assert_eq!(&rgba[..4], &[128, 64, 0, 128]);
+        assert_eq!(&rgba[4..8], &[0, 0, 0, 0]);
     }
 }

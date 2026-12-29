@@ -65,6 +65,11 @@ fn security_configuration_contract() {
         "get_diagnostics",
         "update_settings",
         "reset_all_settings",
+        "reset_settings_section",
+        "export_settings_profile",
+        "import_settings_profile",
+        "pick_file",
+        "copy_region_to_clipboard",
         "reset_hotkeys_to_defaults",
         "validate_hotkey",
         "hotkey_reports",
@@ -238,7 +243,7 @@ fn docs_reference_current_numbers_and_policies() {
     let root = repo_root();
     let readme = fs::read_to_string(root.join("README.md")).unwrap();
     assert!(
-        readme.contains("74 commands"),
+        readme.contains("86 commands"),
         "README should document 74 palette commands"
     );
     assert!(
@@ -252,7 +257,7 @@ fn docs_reference_current_numbers_and_policies() {
     );
     let readme_ru = fs::read_to_string(root.join("README.ru.md")).unwrap();
     assert!(
-        readme_ru.contains("74 команд"),
+        readme_ru.contains("86 команд"),
         "Russian README should document 74 palette commands"
     );
     assert!(
@@ -270,5 +275,5 @@ fn docs_reference_current_numbers_and_policies() {
             || readme_ru.contains("settings.corrupt-")
     );
     let testing = fs::read_to_string(root.join("docs/TESTING.md")).unwrap();
-    assert!(testing.contains("74 команд"));
+    assert!(testing.contains("86 команд"));
 }

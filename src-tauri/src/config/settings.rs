@@ -183,6 +183,18 @@ pub enum ExportFormat {
     #[default]
     Png,
     Jpeg,
+    /// Lossless uncompressed bitmap, always opaque over the matte colour.
+    Bmp,
+}
+
+impl ExportFormat {
+    pub fn extension(self) -> &'static str {
+        match self {
+            ExportFormat::Png => "png",
+            ExportFormat::Jpeg => "jpg",
+            ExportFormat::Bmp => "bmp",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -697,7 +709,55 @@ pub struct ExportSettings {
     pub open_folder_after_export: bool,
     /// Region chosen on screen for the "Selected region" scope (desktop canvas coordinates).
     pub region: Option<ExportRegion>,
+    /// PNG pixels-per-inch metadata written into a pHYs chunk (0 = omit).
+    pub png_dpi: u32,
+    /// Export file name template. Supported tokens: `{date}`, `{time}`,
+    /// `{datetime}`, `{format}`, `{width}`, `{height}`, `{scale}`.
+    pub filename_template: String,
+    /// Put exports into `<folder>/<YYYY>/<YYYY-MM-DD>/` date subfolders.
+    pub date_subfolders: bool,
 }
+
+/// Reset one named settings section to factory defaults in place. Returns
+/// `false` for an unknown section name (nothing changes). The General section
+/// keeps the interface language and the completed-wizard flag, matching the
+/// full reset behaviour.
+pub fn reset_settings_section_values(s: &mut AppSettings, section: &str) -> bool {
+    match section {
+        "general" => {
+            let language = s.general.ui_language.clone();
+            let first_run_done = s.general.first_run_done;
+            s.general = GeneralSettings::default();
+            s.general.ui_language = language;
+            s.general.first_run_done = first_run_done;
+        }
+        "overlay" => s.overlay = OverlaySettings::default(),
+        "drawing" => s.drawing = DrawingSettings::default(),
+        "mouse" => s.mouse = MouseSettings::default(),
+        "hotkeys" => s.hotkeys = HotkeysSettings::default(),
+        "appearance" => s.appearance = AppearanceSettings::default(),
+        "performance" => s.performance = PerformanceSettings::default(),
+        "export" => s.export = ExportSettings::default(),
+        "advanced" => s.advanced = AdvancedSettings::default(),
+        _ => return false,
+    }
+    true
+}
+
+/// Parse a JSON settings profile exported by `export_settings_profile`.
+/// Malformed files and profiles written by a newer schema are rejected.
+pub fn parse_settings_profile(raw: &str) -> Result<AppSettings, String> {
+    let value: serde_json::Value =
+        serde_json::from_str(raw).map_err(|e| format!("The profile is not valid JSON: {e}"))?;
+    let (imported, _migrated) = AppSettings::from_json_value(value)
+        .map_err(|e| format!("Invalid settings profile: {e}"))?;
+    Ok(imported)
+}
+
+pub const DEFAULT_FILENAME_TEMPLATE: &str = "Luma-{date}-{time}";
+pub const MAX_FILENAME_TEMPLATE_LEN: usize = 96;
+pub const PNG_DPI_CHOICES: [u32; 6] = [0, 72, 96, 150, 300, 600];
+pub const DEFAULT_PNG_DPI: u32 = 96;
 
 impl Default for ExportSettings {
     fn default() -> Self {
@@ -711,6 +771,9 @@ impl Default for ExportSettings {
             directory: String::new(),
             open_folder_after_export: false,
             region: None,
+            png_dpi: DEFAULT_PNG_DPI,
+            filename_template: DEFAULT_FILENAME_TEMPLATE.into(),
+            date_subfolders: false,
         }
     }
 }
@@ -895,6 +958,27 @@ pub fn sanitize_metadata_text(raw: &str, max_chars: usize) -> String {
         .collect()
 }
 
+/// Sanitise a user-editable export file name template. Control characters,
+/// path separators and characters Windows forbids in file names are removed;
+/// an empty result falls back to [`DEFAULT_FILENAME_TEMPLATE`].
+pub fn sanitize_filename_template(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| {
+            !c.is_control() && !matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+        })
+        .take(MAX_FILENAME_TEMPLATE_LEN)
+        .collect();
+    // Windows strips trailing dots/spaces from file names; drop them up front so
+    // the template cannot silently collapse into a different name.
+    let trimmed = cleaned.trim().trim_end_matches(['.', ' ']).trim();
+    if trimmed.is_empty() {
+        DEFAULT_FILENAME_TEMPLATE.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 /// Validate a user-chosen export directory. Empty means "use the default
 /// Pictures folder"; anything that is not an existing, safe, local absolute
 /// directory falls back to empty.
@@ -1045,6 +1129,10 @@ impl AppSettings {
         e.jpeg_quality = e.jpeg_quality.clamp(1, 100);
         e.matte_color = normalize_color(&e.matte_color, "#FFFFFF");
         e.directory = sanitize_export_directory(&e.directory);
+        if !PNG_DPI_CHOICES.contains(&e.png_dpi) {
+            e.png_dpi = DEFAULT_PNG_DPI;
+        }
+        e.filename_template = sanitize_filename_template(&e.filename_template);
         if let Some(region) = &mut e.region {
             region.width = clamp_finite(region.width, 1.0, 100_000.0, 100.0);
             region.height = clamp_finite(region.height, 1.0, 100_000.0, 100.0);
@@ -1523,6 +1611,98 @@ mod tests {
         many.drawing.recent_colors = (0..40).map(|i| format!("#{:06X}", i * 1000)).collect();
         many.sanitize();
         assert_eq!(many.drawing.recent_colors.len(), 20);
+    }
+
+    #[test]
+    fn export_pipeline_fields_are_sanitized_and_round_trip() {
+        let mut s = AppSettings::default();
+        assert_eq!(s.export.format, ExportFormat::Png);
+        assert_eq!(s.export.png_dpi, DEFAULT_PNG_DPI);
+        assert_eq!(s.export.filename_template, DEFAULT_FILENAME_TEMPLATE);
+        assert!(!s.export.date_subfolders);
+
+        s.export.format = ExportFormat::Bmp;
+        s.export.png_dpi = 123; // not an offered choice → default
+        s.export.filename_template = "  bad/name:*?<>|.  ".into();
+        s.export.date_subfolders = true;
+        s.sanitize();
+        assert_eq!(s.export.png_dpi, DEFAULT_PNG_DPI);
+        assert_eq!(s.export.filename_template, "badname");
+        assert_eq!(sanitize_filename_template("   "), DEFAULT_FILENAME_TEMPLATE);
+        assert_eq!(
+            sanitize_filename_template(&"x".repeat(200)).len(),
+            MAX_FILENAME_TEMPLATE_LEN
+        );
+
+        let mut keep = AppSettings::default();
+        keep.export.png_dpi = 300;
+        keep.export.filename_template = "Lesson {date} {format}".into();
+        keep.sanitize();
+        assert_eq!(keep.export.png_dpi, 300);
+        assert_eq!(keep.export.filename_template, "Lesson {date} {format}");
+
+        // Unknown format strings reset the export section to its defaults
+        // instead of breaking the whole settings load.
+        let raw = serde_json::json!({ "export": { "format": "webp", "png_dpi": 600 } });
+        let (parsed, _) = AppSettings::from_json_value(raw).unwrap();
+        assert_eq!(parsed.export.format, ExportFormat::Png);
+        assert_eq!(parsed.export.png_dpi, DEFAULT_PNG_DPI);
+
+        // Round-trip of the new format and fields through JSON.
+        let json = serde_json::to_string(&keep).unwrap();
+        let back: AppSettings = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.export.png_dpi, 300);
+        assert_eq!(back.export.filename_template, "Lesson {date} {format}");
+    }
+
+    #[test]
+    fn section_reset_only_touches_the_named_section() {
+        let mut s = AppSettings::default();
+        s.general.ui_language = "de".into();
+        s.general.first_run_done = true;
+        s.general.close_to_tray = false;
+        s.drawing.size = 33.0;
+        s.export.format = ExportFormat::Bmp;
+
+        assert!(!reset_settings_section_values(&mut s, "nope"));
+        assert!(reset_settings_section_values(&mut s, "drawing"));
+        assert_eq!(s.drawing.size, DrawingSettings::default().size);
+        // Other pages keep their values.
+        assert_eq!(s.export.format, ExportFormat::Bmp);
+        assert!(!s.general.close_to_tray);
+
+        assert!(reset_settings_section_values(&mut s, "export"));
+        assert_eq!(s.export.format, ExportFormat::Png);
+        assert!(reset_settings_section_values(&mut s, "general"));
+        assert!(s.general.close_to_tray);
+        assert_eq!(
+            s.general.ui_language, "de",
+            "language survives a General reset"
+        );
+        assert!(s.general.first_run_done, "wizard is not replayed");
+    }
+
+    #[test]
+    fn settings_profile_parses_exported_json_and_rejects_future_versions() {
+        let mut s = AppSettings::default();
+        s.general.ui_language = "fr".into();
+        s.drawing.size = 12.5;
+        s.export.format = ExportFormat::Bmp;
+        s.export.png_dpi = 300;
+        let raw = serde_json::to_string_pretty(&s).unwrap();
+        let parsed = parse_settings_profile(&raw).unwrap();
+        assert_eq!(parsed.general.ui_language, "fr");
+        assert_eq!(parsed.drawing.size, 12.5);
+        assert_eq!(parsed.export.format, ExportFormat::Bmp);
+        assert_eq!(parsed.export.png_dpi, 300);
+
+        assert!(parse_settings_profile("not json").is_err());
+        let future = serde_json::json!({ "version": 9999 });
+        assert!(parse_settings_profile(&future.to_string()).is_err());
+        // A partial profile fills missing sections with defaults.
+        let partial = parse_settings_profile(r#"{"drawing":{"size":20.0}}"#).unwrap();
+        assert_eq!(partial.drawing.size, 20.0);
+        assert_eq!(partial.export.filename_template, DEFAULT_FILENAME_TEMPLATE);
     }
 
     #[test]

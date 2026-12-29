@@ -357,17 +357,17 @@ async function main() {
     assert(historyTitles.start === "Hotkeys" && historyTitles.back1 === "Drawing" && historyTitles.back2 === "Language" && historyTitles.forward === "Drawing", "Alt+Left/Right history failed: " + JSON.stringify(historyTitles));
     console.log("PASS feature: Alt+Left/Right section history");
 
-    // 3. Command palette: opens on Ctrl+K, lists all 74 commands, filters, Esc closes.
+    // 3. Command palette: opens on Ctrl+K, lists all 86 commands, filters, Esc closes.
     await evaluate(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', code: 'KeyK', ctrlKey: true, bubbles: true }))`);
     await waitFor(`document.querySelectorAll('.palette-item').length > 0`, 3000, "palette open");
     const paletteCount = await evaluate(`document.querySelectorAll('.palette-item').length`);
-    assert(paletteCount === 74, `palette has ${paletteCount} commands, expected 74`);
+    assert(paletteCount === 86, `palette has ${paletteCount} commands, expected 86`);
     await evaluate(`(() => { const i = document.querySelector('#palette-input'); i.value = 'self'; i.dispatchEvent(new Event('input', { bubbles: true })); })()`);
     await sleep(150);
     const paletteText = await evaluate(`document.querySelector('#palette-list').innerText`);
     assert(/self-check/i.test(paletteText), "palette filter 'self' did not find self-check: " + paletteText.slice(0, 120));
     const paletteCounter = await evaluate(`document.querySelector('#palette-count')?.textContent || ''`);
-    assert(/^\d+ \/ 74 · #\d+$/.test(paletteCounter), "palette result counter is wrong: " + paletteCounter);
+    assert(/^\d+ \/ 86 · #\d+$/.test(paletteCounter), "palette result counter is wrong: " + paletteCounter);
     // A language change arriving from the backend must not break the open palette.
     await evaluate(`(async () => {
       const api = window.__TAURI__.core;
@@ -403,7 +403,7 @@ async function main() {
     await evaluate(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true }))`);
     await sleep(120);
     assert((await evaluate(`document.querySelectorAll('.palette').length`)) === 0, "palette did not close on Escape");
-    console.log("PASS palette: 74 commands, filtering, Escape close");
+    console.log("PASS palette: 86 commands, filtering, Escape close");
 
     // 3b. Feature: Ctrl+Shift+P opens the same palette.
     await evaluate(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'P', code: 'KeyP', ctrlKey: true, shiftKey: true, bubbles: true, cancelable: true }))`);

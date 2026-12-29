@@ -295,6 +295,9 @@ pub struct AppController {
     activation_watch: Mutex<ActivationWatch>,
     quitting: AtomicBool,
     recording: AtomicBool,
+    /// Set while a "copy region to clipboard" selection is awaiting its
+    /// `RegionSelected` event, so it is not mistaken for an export region.
+    pending_region_copy: AtomicBool,
     /// Last signal produced by the OS hook, for deduplicating the UI fallback.
     last_hook_signal: Mutex<Option<(HotkeyAction, bool, Instant)>>,
     save_dirty: AtomicBool,
@@ -551,6 +554,7 @@ impl AppController {
             activation_watch: Mutex::new(ActivationWatch::default()),
             quitting: AtomicBool::new(false),
             recording: AtomicBool::new(false),
+            pending_region_copy: AtomicBool::new(false),
             last_hook_signal: Mutex::new(None),
             save_dirty: AtomicBool::new(false),
             save_lock: Mutex::new(()),
@@ -1619,6 +1623,12 @@ impl AppController {
                     });
             }
             OverlayEvent::RegionSelected(region) => {
+                // A region picked for "copy to clipboard" is consumed here and
+                // must not overwrite the export region setting.
+                if self.pending_region_copy.swap(false, Ordering::SeqCst) {
+                    self.spawn_copy_region(region);
+                    return;
+                }
                 let mut s = self.settings.write();
                 s.export.region = Some(region);
                 s.export.scope = ExportScope::SelectedRegion;
@@ -1793,6 +1803,78 @@ impl AppController {
         self.update_settings(s)
     }
 
+    /// Reset a single settings page to its factory defaults while leaving every
+    /// other page untouched. The General page keeps the interface language and
+    /// the completed-wizard flag, matching the full reset behaviour.
+    pub fn reset_settings_section(self: &Arc<Self>, section: &str) -> Result<AppSettings, String> {
+        let mut s = self.settings.read().clone();
+        if !reset_settings_section_values(&mut s, section) {
+            return Err("Unknown settings section".into());
+        }
+        s.sanitize();
+        self.update_settings(s)
+    }
+
+    /// Write a portable JSON snapshot of every preference into `folder` and
+    /// return the new file path. The folder must pass the same validation as
+    /// export destinations; the file name is unique and never overwritten.
+    pub fn export_settings_profile(&self, folder: &str) -> Result<PathBuf, String> {
+        let dir = export::validate_export_directory(std::path::Path::new(folder.trim()))
+            .map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("Could not create the profile folder: {e}"))?;
+        let settings = self.settings.read().clone();
+        let json = serde_json::to_vec_pretty(&settings)
+            .map_err(|e| format!("Could not serialise settings: {e}"))?;
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        for attempt in 0..100u32 {
+            let name = if attempt == 0 {
+                format!("Luma-Profile-{secs}.json")
+            } else {
+                format!("Luma-Profile-{secs}-{attempt}.json")
+            };
+            let path = dir.join(name);
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(mut f) => {
+                    use std::io::Write as _;
+                    f.write_all(&json)
+                        .and_then(|_| f.sync_all())
+                        .map_err(|e| format!("Could not write the settings profile: {e}"))?;
+                    return Ok(path);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(format!("Could not write the settings profile: {e}")),
+            }
+        }
+        Err("Could not find a free profile file name".into())
+    }
+
+    /// Read a settings profile chosen by the user and apply it atomically.
+    /// Oversized, malformed or newer-version files are rejected before any
+    /// current setting changes.
+    pub fn import_settings_profile(self: &Arc<Self>, path: &str) -> Result<AppSettings, String> {
+        const MAX_PROFILE_BYTES: u64 = 2 * 1024 * 1024;
+        let p = std::path::Path::new(path);
+        let meta = std::fs::metadata(p).map_err(|e| format!("Could not read the profile: {e}"))?;
+        if !meta.is_file() {
+            return Err("The profile path is not a file".into());
+        }
+        if meta.len() > MAX_PROFILE_BYTES {
+            return Err("The profile file is too large".into());
+        }
+        let raw =
+            std::fs::read_to_string(p).map_err(|e| format!("Could not read the profile: {e}"))?;
+        let imported = parse_settings_profile(&raw)?;
+        self.update_settings(imported)
+    }
+
     pub fn validate_hotkey(&self, action: HotkeyAction, raw: &str) -> ValidationDto {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
@@ -1956,10 +2038,7 @@ impl AppController {
             width: outcome.width,
             height: outcome.height,
             bytes_len: outcome.bytes_len,
-            format: match outcome.format {
-                ExportFormat::Png => "png".into(),
-                ExportFormat::Jpeg => "jpg".into(),
-            },
+            format: outcome.format.extension().into(),
         };
         *self.last_export.lock() = Some(outcome.clone());
         if settings.open_folder_after_export {
@@ -2058,13 +2137,58 @@ impl AppController {
     }
 
     pub fn begin_region_selection(&self) {
+        // An export region pick always wins over a stale pending copy request
+        // (for example after a copy selection was cancelled).
+        self.pending_region_copy.store(false, Ordering::SeqCst);
         self.send_overlay(OverlayCommand::BeginRegionSelection);
         // Bring the overlay thread to the front even when it is idle by sending a no-op wake:
         // BeginRegionSelection itself creates the selector windows immediately.
     }
 
     pub fn cancel_region_selection(&self) {
+        self.pending_region_copy.store(false, Ordering::SeqCst);
         self.send_overlay(OverlayCommand::CancelRegionSelection);
+    }
+
+    /// Let the user pick a screen region and copy its pixels (not the
+    /// annotations) straight into the Windows clipboard as a bitmap + PNG.
+    pub fn copy_region_to_clipboard(&self) {
+        self.pending_region_copy.store(true, Ordering::SeqCst);
+        self.send_overlay(OverlayCommand::BeginRegionSelection);
+    }
+
+    fn spawn_copy_region(self: &Arc<Self>, region: ExportRegion) {
+        let weak = Arc::downgrade(self);
+        let _ = std::thread::Builder::new()
+            .name("luma-copy-region".into())
+            .spawn(move || {
+                use crate::drawing::engine::ScreenAccess;
+                let rect = crate::drawing::geometry::Rect::from_xywh(
+                    region.x,
+                    region.y,
+                    region.width,
+                    region.height,
+                );
+                let result = (|| -> Result<(u32, u32), String> {
+                    let capture = crate::input::pointer::GdiScreen
+                        .capture_region(rect)
+                        .ok_or_else(|| "Could not capture the selected region".to_string())?;
+                    let png = export::encode_screenshot_png(&capture).map_err(|e| e.to_string())?;
+                    #[cfg(windows)]
+                    crate::platform::windows::set_clipboard_image(
+                        capture.width,
+                        capture.height,
+                        &capture.rgba,
+                        &png,
+                    )?;
+                    Ok((capture.width, capture.height))
+                })();
+                let Some(c) = weak.upgrade() else { return };
+                match result {
+                    Ok((w, h)) => c.toast(format!("Copied {w} × {h} image to clipboard"), None),
+                    Err(e) => c.toast(format!("Copy failed: {e}"), None),
+                }
+            });
     }
 
     // -----------------------------------------------------------------------

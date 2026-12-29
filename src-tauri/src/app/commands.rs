@@ -214,6 +214,71 @@ pub async fn pick_folder(app: AppHandle) -> Result<Option<String>, String> {
 }
 
 #[tauri::command]
+pub async fn pick_file(app: AppHandle) -> Result<Option<String>, String> {
+    let owner = app
+        .get_webview_window("main")
+        .and_then(|w| w.hwnd().ok())
+        .map(|h| h.0 as isize);
+    tauri::async_runtime::spawn_blocking(move || {
+        win::pick_file(owner).map(|p| p.to_string_lossy().to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+/// Start an on-screen region pick and copy the captured pixels (without the
+/// annotation layer) straight to the Windows clipboard.
+#[tauri::command]
+pub fn copy_region_to_clipboard(controller: Ctl<'_>) {
+    controller.copy_region_to_clipboard();
+}
+
+#[tauri::command]
+pub async fn reset_settings_section(
+    controller: Ctl<'_>,
+    section: String,
+) -> Result<AppSettings, String> {
+    if section.is_empty() || section.len() > 32 {
+        return Err("Unknown settings section".into());
+    }
+    let c = controller.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || c.reset_settings_section(&section))
+        .await
+        .map_err(|e| format!("Reset task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn export_settings_profile(
+    controller: Ctl<'_>,
+    folder: String,
+) -> Result<String, String> {
+    if folder.len() > MAX_REVEAL_PATH_LEN {
+        return Err("The folder path is too long".into());
+    }
+    let c = controller.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        c.export_settings_profile(&folder)
+            .map(|p| p.to_string_lossy().to_string())
+    })
+    .await
+    .map_err(|e| format!("Profile task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn import_settings_profile(
+    controller: Ctl<'_>,
+    path: String,
+) -> Result<AppSettings, String> {
+    if path.is_empty() || path.len() > MAX_REVEAL_PATH_LEN {
+        return Err("Invalid profile path".into());
+    }
+    let c = controller.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || c.import_settings_profile(&path))
+        .await
+        .map_err(|e| format!("Profile task failed: {e}"))?
+}
+
+#[tauri::command]
 pub async fn export_preview(
     controller: Ctl<'_>,
     settings: ExportSettings,

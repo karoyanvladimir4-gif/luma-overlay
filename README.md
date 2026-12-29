@@ -6,13 +6,13 @@
 
 A native Windows drawing overlay written in Rust. Press a hotkey, annotate any app with ink, shapes, text, spotlight and laser, then hide the layer and get straight back to what you were doing — no account, no cloud canvas, no browser tab in the way.
 
-[**Русский**](README.ru.md) · [Design notes](DESIGN.md) · [Architecture](docs/ARCHITECTURE.md) · [Testing](docs/TESTING.md) · [Changelog](docs/CHANGELOG.md)
+[**Русский**](README.ru.md) · [Design notes](DESIGN.md) · [Architecture](docs/ARCHITECTURE.md) · [Testing](docs/TESTING.md) · [Changelog](docs/CHANGELOG.md) · [Roadmap](ROADMAP.md)
 
 ![Platform: Windows 10/11 x64](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D4?style=flat-square)
 ![Rust 1.100.1](https://img.shields.io/badge/Rust-1.100.1%20pinned-f74c00?style=flat-square&logo=rust&logoColor=white)
 ![UI: Tauri 2 / WebView2](https://img.shields.io/badge/UI-Tauri%202%20%2F%20WebView2-24C8DB?style=flat-square)
 ![License: MIT](https://img.shields.io/badge/license-MIT-2ea44f?style=flat-square)
-![Tests: 488 passing](https://img.shields.io/badge/tests-488%20passing-2ea44f?style=flat-square)
+![Tests: 498 passing](https://img.shields.io/badge/tests-498%20passing-2ea44f?style=flat-square)
 
 <img src="docs/screenshots/overview-light.png" alt="Luma Overlay settings window — Draft Light theme" width="920">
 
@@ -62,9 +62,11 @@ The overlay itself is pure native Win32 and Rust. The settings window is a light
 - Multi-line Text with font/size/bold/alignment, Sticky notes, Numbered markers, Ruler & measure, GDI Colour picker and Screenshot region.
 - **Graphics tablets (Windows Ink / `WM_POINTER`)** — per-point pressure and tilt, eraser tip, barrel-button pan, palm rejection.
 - **Smart Shape Recognition & Auto-Correction** — draw freehand with the mouse, pen or finger, then hold still at the last point for ~600 ms (500–700 ms feel, configurable). All 112 shapes are also available as ready-made shapes in the **Insert shape** gallery. The stroke smoothly morphs into a clean shape from a **112-shape catalogue** (lines, arrows, polygons 3–12 sides, stars 4/5/6/8, heart, crescent, drop, cloud, spiral, ring, brackets, lightning, Reuleaux shapes, lemniscate, cardioid, superellipse, arbelos, pentagram/hexagram, cube/cylinder/cone/pyramid/torus projections, sine segment, Lissajous figure), preserving position, size and orientation. Two selectable shape bases (`shape_bases/base_user_geometry.json` and `shape_bases/base_pro_invariant.json`), three power modes (`light` / `medium` / `ultra`) and three algorithms (`geometric` / `vector_invariant` / `multi_candidate`) are switchable at runtime in **Drawing → Stroke feel**. The pipeline uses Savitzky-Golay tremor filtering, corner-preserving resampling, RDP corner fits, rotation/scale-invariant complex Procrustes template alignment, Fourier/radial/turning descriptors, confusion penalties and stroke history; a compact popover resolves ambiguous candidates, signature-like scribbles are protected from false recognition, and one Undo restores the raw contour. Releasing immediately keeps the freehand stroke; resuming movement during a pause continues freehand drawing; everything works at any zoom, on both canvases and with normal Undo/Redo.
-- Select / move / resize / rotate, marquee selection, copy & paste between canvases, duplicate, undo/redo with a memory budget, zoom 50–400 % and panning.
+- Select / move / resize / rotate, marquee selection, copy & paste between canvases, duplicate, undo/redo with a memory budget, zoom 50–400 % and panning. **Align & distribute** repositions two or more selected objects (left/centre/right/top/middle/bottom; horizontal/vertical distribution) in one undoable step.
 - **Quick actions flyout** — font size slider (8–300 px) and 24 one-click actions: bold, alignment, pressure, auto-shapes, snap to grid, smoothing, ordering, clipboard, zoom, toolbar orientation, backdrop cycle, save session and copy drawing to clipboard.
-- **Export** — PNG with transparency or JPEG (quality 40–100), whole desktop / selected region / panel content, 0.25×–4× scale, live preview, atomic writes and “Reveal in Explorer”.
+- **Export** — PNG with transparency (with optional print resolution metadata: 72/96/150/300/600 DPI), JPEG (quality 40–100) or lossless BMP, whole desktop / selected region / panel content, 0.25×–4× scale, live preview, atomic writes and “Reveal in Explorer”. File names follow an editable template (`{date}`, `{time}`, `{datetime}`, `{format}`, `{width}`, `{height}`, `{scale}`) with optional `YEAR/YEAR-MM-DD` date subfolders.
+- **Copy region to clipboard** — pick any rectangle on screen and copy its pixels (without the annotation layer) straight to the Windows clipboard.
+- **Settings profile & page reset** — export every preference to a portable JSON profile, import it on another PC, or reset a single settings page to defaults without touching the others.
 - **Sessions `.luma`** — save both canvases, list and load sessions (undoable), autosave for crash recovery.
 - **Text-to-Shape DSL** — turn lines like `rect 40,40 200x120 fill` or `arrow 0,0 300,200` into editable shapes in one undo step.
 
@@ -74,8 +76,9 @@ The interface is built around a **Draft Light** idea: mineral paper, porcelain c
 
 - Light, dark, system and fully custom themes with WCAG-checked accent contrast.
 - 11 pages: Overview, General, Language, Overlay, Drawing, Mouse & Touchpad, Hotkeys, Appearance, Performance, Export and Advanced.
-- **13 languages** — English, Հայերեն, Русский, Deutsch, Français, Español, Italiano, Português, Polski, Türkçe, 简体中文, 日本語, 한국어 — with 896 keys per locale and instant switching.
-- **Command Palette** (`Ctrl+K`): 74 commands with fuzzy search and history.
+- **13 languages** — English, Հայերեն, Русский, Deutsch, Français, Español, Italiano, Português, Polski, Türkçe, 简体中文, 日本語, 한국어 — with 933 keys per locale and instant switching.
+- **Command Palette** (`Ctrl+K`): 86 commands with fuzzy search and history.
+- **Printable shortcut cheat sheet** — every assigned shortcut grouped by action, with a print layout.
 - Four-step first-run wizard (language, activation key, autostart, cheat sheet), live diagnostics, 7-point self-check and tray controls.
 
 ### Native where it matters
@@ -190,7 +193,7 @@ Settings changes are written atomically (`write_atomic`: unique temp file, `sync
 
 Luma is a small product with a deliberately serious engineering backbone:
 
-- **488 Rust tests passing** (408 unit + 6 backdrop + 4 contracts + 51 flows + 1 golden + 7 property + 1 short soak + 10 tablet; one long soak is `ignored` by default), plus **24 + 24 setup-tools tests**, **52 Node UI tests**, and an i18n audit over 896 keys × 13 locales.
+- **498 Rust tests passing** (417 unit + 6 backdrop + 4 contracts + 52 flows + 1 golden + 7 property + 1 short soak + 10 tablet; one long soak is `ignored` by default), plus **24 + 24 setup-tools tests**, **52 Node UI tests**, and an i18n audit over 933 keys × 13 locales.
 - **Golden-image, property/fuzz, soak and fault tests**, plus a real-WebView2 E2E smoke and a GDI/USER handle leak check.
 - **Performance gate:** `benchmarks/baseline.json` + `scripts/bench-check.cjs` fail CI on a median regression above 20 %. On the reference machine a dirty swizzle is ≈ 16.7 µs vs 810.9 µs full-frame, and a cached frame with 240 objects is ≈ 112.8 µs vs 11.45 ms for a full scene render.
 - **CI** runs formatting, `clippy -D warnings`, Rust tests, benchmark gate, soak, JS tests, i18n audit, `cargo-deny`, `cargo-audit`, Tauri build, setup-tools E2E/GUI tests, portable `--selfcheck`, SBOM and artifact checks.
