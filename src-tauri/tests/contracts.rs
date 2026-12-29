@@ -21,7 +21,7 @@ fn read_json(rel: &str) -> serde_json::Value {
 #[test]
 fn security_configuration_contract() {
     let conf = read_json("src-tauri/tauri.conf.json");
-    assert_eq!(conf["version"], "1.2.1", "version must stay 1.2.1");
+    assert_eq!(conf["version"], "1.2.2", "version must stay 1.2.2");
     let csp = conf["app"]["security"]["csp"]
         .as_str()
         .expect("CSP must be enabled (not null)");
@@ -76,6 +76,9 @@ fn security_configuration_contract() {
         "set_hotkey_recording",
         "ui_hotkey_fallback",
         "insert_shape",
+        "insert_image_file",
+        "insert_clipboard_image",
+        "history_jump",
         "selection_action",
         "set_active",
         "toggle_active",
@@ -149,7 +152,7 @@ fn supply_chain_and_tooling_files_exist() {
 
     let cargo = fs::read_to_string(root.join("src-tauri/Cargo.toml")).expect("Cargo.toml");
     assert!(cargo.contains("license = \"MIT\""));
-    assert!(cargo.contains("version = \"1.2.1\""));
+    assert!(cargo.contains("version = \"1.2.2\""));
     assert!(!cargo.contains("version = \"2.0.0\""));
     assert!(cargo.contains("name = \"core_bench\""));
 
@@ -243,7 +246,7 @@ fn docs_reference_current_numbers_and_policies() {
     let root = repo_root();
     let readme = fs::read_to_string(root.join("README.md")).unwrap();
     assert!(
-        readme.contains("86 commands"),
+        readme.contains("92 commands"),
         "README should document 74 palette commands"
     );
     assert!(
@@ -257,7 +260,7 @@ fn docs_reference_current_numbers_and_policies() {
     );
     let readme_ru = fs::read_to_string(root.join("README.ru.md")).unwrap();
     assert!(
-        readme_ru.contains("86 команд"),
+        readme_ru.contains("92 команд"),
         "Russian README should document 74 palette commands"
     );
     assert!(
@@ -275,5 +278,5 @@ fn docs_reference_current_numbers_and_policies() {
             || readme_ru.contains("settings.corrupt-")
     );
     let testing = fs::read_to_string(root.join("docs/TESTING.md")).unwrap();
-    assert!(testing.contains("86 команд"));
+    assert!(testing.contains("92 команд"));
 }

@@ -678,6 +678,25 @@ pub struct RulerData {
     pub end: Point,
 }
 
+/// Placed raster image. `data` holds the original PNG/JPEG/BMP bytes encoded
+/// as standard base64 so a `.luma` session is fully self-contained; `width`
+/// and `height` are the natural pixel dimensions and `rect` is the canvas
+/// rectangle the image is stretched to (before the object rotation).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ImageData {
+    pub rect: Rect,
+    pub width: u32,
+    pub height: u32,
+    pub data: String,
+}
+
+impl ImageData {
+    /// Byte footprint of the embedded payload (used by history budgeting).
+    pub fn payload_len(&self) -> usize {
+        self.data.len()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ObjectGeometry {
     Stroke(StrokeData),
@@ -687,6 +706,7 @@ pub enum ObjectGeometry {
     Sticky(StickyData),
     Spotlight(SpotlightData),
     Ruler(RulerData),
+    Image(ImageData),
 }
 
 pub fn triangle_vertices(rect: Rect) -> [Point; 3] {
@@ -1010,6 +1030,7 @@ impl ObjectGeometry {
             ObjectGeometry::Sticky(s) => s.rect,
             ObjectGeometry::Spotlight(s) => s.hole,
             ObjectGeometry::Ruler(r) => Rect::from_points(r.start, r.end).inflate(18.0),
+            ObjectGeometry::Image(i) => i.rect,
         }
     }
 
@@ -1030,6 +1051,7 @@ impl ObjectGeometry {
                 r.start = r.start.add(dx, dy);
                 r.end = r.end.add(dx, dy);
             }
+            ObjectGeometry::Image(i) => i.rect = i.rect.translate(dx, dy),
         }
     }
 
@@ -1075,6 +1097,14 @@ impl ObjectGeometry {
             ObjectGeometry::Ruler(r) => {
                 r.start = scale_point(r.start, ox, oy, sx, sy);
                 r.end = scale_point(r.end, ox, oy, sx, sy);
+            }
+            ObjectGeometry::Image(i) => {
+                let mut r = scale_rect(i.rect, ox, oy, sx, sy);
+                // Keep the aspect-ratio handles usable; never let an image
+                // collapse to zero or invert.
+                r.w = r.w.max(16.0);
+                r.h = r.h.max(16.0);
+                i.rect = r;
             }
         }
     }
@@ -1127,6 +1157,7 @@ impl ObjectGeometry {
             ObjectGeometry::Ruler(r) => {
                 distance_point_segment(p, r.start, r.end) <= ruler_tolerance.max(0.0) + tolerance
             }
+            ObjectGeometry::Image(i) => i.rect.inflate(tolerance * 0.5).contains(p),
         }
     }
 }
@@ -1226,6 +1257,7 @@ impl Object {
             ObjectGeometry::Sticky(_) => "Sticky note",
             ObjectGeometry::Spotlight(_) => "Spotlight",
             ObjectGeometry::Ruler(_) => "Ruler",
+            ObjectGeometry::Image(_) => "Image",
         }
     }
 }

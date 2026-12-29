@@ -555,7 +555,48 @@ fn render_object_impl(pixmap: &mut Pixmap, obj: &Object, ctx: &RenderCtx, cache_
         ObjectGeometry::Sticky(s) => render_sticky(pixmap, obj, s, ctx),
         ObjectGeometry::Spotlight(_) => {}
         ObjectGeometry::Ruler(r) => render_ruler(pixmap, obj, r, ctx),
+        ObjectGeometry::Image(i) => render_image(pixmap, obj, i, ctx),
     }
+}
+
+/// Draw a placed raster image. The decoded pixmap comes from the bounded
+/// content-addressed cache in `drawing::images`, so dragging or zooming never
+/// re-decodes the payload; the rectangle maps the natural image bounds into
+/// canvas space with the object's rotation and opacity applied.
+fn render_image(pixmap: &mut Pixmap, obj: &Object, img: &ImageData, ctx: &RenderCtx) {
+    let r = img.rect;
+    if !(r.w > 0.0
+        && r.h > 0.0
+        && r.x.is_finite()
+        && r.y.is_finite()
+        && r.w.is_finite()
+        && r.h.is_finite())
+        || obj.opacity <= 0.0
+    {
+        return;
+    }
+    let Some(src) = super::images::cached_pixmap(&img.data, img.width, img.height) else {
+        return;
+    };
+    let sw = src.width() as f32;
+    let sh = src.height() as f32;
+    if !(sw > 0.0 && sh > 0.0) {
+        return;
+    }
+    let mut t = ctx.transform;
+    if obj.rotation != 0.0 {
+        let pivot = obj.pivot();
+        t = t.pre_concat(Transform::from_rotate_at(obj.rotation, pivot.x, pivot.y));
+    }
+    t = t.pre_concat(Transform::from_translate(r.x, r.y));
+    t = t.pre_concat(Transform::from_scale(r.w / sw, r.h / sh));
+    let paint = PixmapPaint {
+        opacity: obj.opacity.clamp(0.0, 1.0),
+        blend_mode: BlendMode::SourceOver,
+        quality: FilterQuality::Bilinear,
+    };
+    let src_pm: &Pixmap = src.as_ref();
+    pixmap.draw_pixmap(0, 0, src_pm.as_ref(), &paint, t, None);
 }
 
 fn spotlight_hole_path(obj: &Object, s: &SpotlightData) -> Option<Path> {
@@ -792,6 +833,7 @@ pub fn trim_path_caches() {
         c.shape.clear();
         c.grain.clear();
     });
+    super::images::trim_image_cache();
 }
 
 #[cfg(test)]

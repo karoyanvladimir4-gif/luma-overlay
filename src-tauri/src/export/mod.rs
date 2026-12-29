@@ -5,7 +5,7 @@
 
 use crate::config::settings::{
     is_reserved_device_name, parse_hex_color, sanitize_filename_template, ExportFormat,
-    ExportScope, ExportSettings,
+    ExportScope, ExportSettings, TextAlign,
 };
 use crate::drawing::engine::ScreenCapture;
 use crate::drawing::geometry::Rect;
@@ -77,6 +77,8 @@ pub struct RenderPlan {
     pub jpeg_quality: u8,
     /// PNG pHYs density in pixels per inch (0 = no pHYs chunk).
     pub png_dpi: u32,
+    /// Resolved watermark caption burned into the bottom-right corner.
+    pub watermark: Option<String>,
 }
 
 /// Compute the region, output dimensions and style for an export.
@@ -127,6 +129,16 @@ pub fn plan_export(
     // JPEG and BMP have no alpha channel; PNG honours the transparency toggle.
     let transparent = settings.transparent_background && format == ExportFormat::Png;
     let matte = parse_hex_color(&settings.matte_color).unwrap_or([255, 255, 255]);
+    let watermark = if settings.watermark_enabled {
+        let text = expand_watermark_text(&settings.watermark_text, local_time_parts());
+        if text.trim().is_empty() {
+            None
+        } else {
+            Some(text)
+        }
+    } else {
+        None
+    };
     Ok(RenderPlan {
         canvas_rect,
         objects,
@@ -138,6 +150,7 @@ pub fn plan_export(
         format,
         jpeg_quality: settings.jpeg_quality.clamp(1, 100),
         png_dpi: settings.png_dpi,
+        watermark,
     })
 }
 
@@ -176,7 +189,63 @@ pub fn render_plan(plan: &RenderPlan, fonts: &FontStore) -> Result<Pixmap, Expor
         visible_canvas: plan.canvas_rect,
     };
     render_scene(&mut pixmap, &plan.objects, &ctx);
+    if let Some(text) = &plan.watermark {
+        draw_export_watermark(&mut pixmap, text, fonts);
+    }
     Ok(pixmap)
+}
+
+/// Draw the optional caption strip in the bottom-right corner of an export, in
+/// output pixel space so it keeps a constant physical size at any export scale.
+fn draw_export_watermark(pixmap: &mut Pixmap, text: &str, fonts: &FontStore) {
+    let w = pixmap.width() as f32;
+    let h = pixmap.height() as f32;
+    if w < 16.0 || h < 12.0 || text.trim().is_empty() {
+        return;
+    }
+    let scale = (w.min(h) / 900.0).clamp(0.6, 4.0);
+    let fs = (15.0 * scale).clamp(10.0, 64.0);
+    let family = "Segoe UI";
+    let layout = fonts.layout(text, family, fs, true, TextAlign::Left);
+    if !(layout.width > 0.0 && layout.height > 0.0) {
+        return;
+    }
+    let pad_x = (8.0 * scale).max(6.0);
+    let pad_y = (5.0 * scale).max(4.0);
+    let margin = (14.0 * scale).max(8.0);
+    let pill_w = (layout.width + pad_x * 2.0).min(w).max(1.0);
+    let pill_h = (layout.height + pad_y * 2.0).min(h).max(1.0);
+    let x = ((w - pill_w - margin).max(0.0)).floor();
+    let y = ((h - pill_h - margin).max(0.0)).floor();
+    if let Some(rect) = tiny_skia::Rect::from_xywh(x, y, pill_w, pill_h) {
+        let mut paint = tiny_skia::Paint::default();
+        paint.set_color_rgba8(20, 22, 26, 150);
+        paint.anti_alias = true;
+        pixmap.fill_rect(rect, &paint, tiny_skia::Transform::identity(), None);
+    }
+    let _ = fonts.draw_text(
+        pixmap,
+        text,
+        family,
+        fs,
+        true,
+        TextAlign::Left,
+        [255, 255, 255],
+        0.94,
+        x + pad_x,
+        y + pad_y,
+        None,
+    );
+}
+
+/// Expand `{date}`, `{time}` and `{datetime}` tokens in watermark text.
+fn expand_watermark_text(template: &str, parts: LocalParts) -> String {
+    let date = parts.date();
+    let time = parts.time();
+    template
+        .replace("{date}", &date)
+        .replace("{time}", &time)
+        .replace("{datetime}", &format!("{date}-{time}"))
 }
 
 /// Build the premultiplied → straight conversion table:
@@ -1509,6 +1578,34 @@ mod tests {
         assert_eq!(img.dimensions(), (400, 300));
         assert_eq!(img.get_pixel(350, 50).0, [255, 255, 255, 255]);
         assert_eq!(img.get_pixel(200, 180).0, [0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn watermark_burns_caption_into_exports_and_expands_tokens() {
+        let snap = sample_snapshot();
+        let mut s = settings();
+        s.scope = ExportScope::PanelContent;
+        s.transparent_background = true;
+        let (plan, plain) = render_and_encode(&snap, &s).unwrap();
+        assert!(plan.watermark.is_none());
+        let plain_img = image::load_from_memory(&plain).unwrap().to_rgba8();
+        let (w, h) = plain_img.dimensions();
+        assert_eq!(plain_img.get_pixel(w - 4, h - 4).0[3], 0);
+
+        s.watermark_enabled = true;
+        s.watermark_text = "Luma {date} {time}".into();
+        let (plan, bytes) = render_and_encode(&snap, &s).unwrap();
+        let caption = plan.watermark.clone().expect("watermark resolved");
+        assert!(caption.starts_with("Luma 20"));
+        assert!(!caption.contains('{'), "tokens expanded: {caption}");
+        let img = image::load_from_memory(&bytes).unwrap().to_rgba8();
+        let corner = img.get_pixel(w - 12, h - 12).0;
+        assert!(corner[3] > 100, "caption pill present: {corner:?}");
+
+        // Disabled watermark leaves the plan clean again.
+        s.watermark_enabled = false;
+        let (plan, _) = render_and_encode(&snap, &s).unwrap();
+        assert!(plan.watermark.is_none());
     }
 
     #[test]

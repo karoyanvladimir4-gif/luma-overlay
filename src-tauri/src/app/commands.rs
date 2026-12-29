@@ -110,6 +110,62 @@ pub fn insert_shape(
     Ok(())
 }
 
+/// Open a native file dialog, decode the chosen PNG/JPEG/BMP image and insert
+/// it into the active canvas as an editable, undoable object.
+#[tauri::command]
+pub async fn insert_image_file(
+    app: AppHandle,
+    controller: Ctl<'_>,
+) -> Result<Option<[u32; 2]>, String> {
+    let c = controller.inner().clone();
+    let owner = app
+        .get_webview_window("main")
+        .and_then(|w| w.hwnd().ok())
+        .map(|h| h.0 as isize);
+    tauri::async_runtime::spawn_blocking(move || -> Result<Option<[u32; 2]>, String> {
+        let Some(path) = win::pick_file(owner) else {
+            return Ok(None);
+        };
+        const MAX_IMAGE_FILE_BYTES: u64 = 16 * 1024 * 1024;
+        let meta =
+            std::fs::metadata(&path).map_err(|e| format!("Could not read the image: {e}"))?;
+        if !meta.is_file() {
+            return Err("The selected image path is not a file".into());
+        }
+        if meta.len() > MAX_IMAGE_FILE_BYTES {
+            return Err("The image file is too large".into());
+        }
+        let bytes = std::fs::read(&path).map_err(|e| format!("Could not read the image: {e}"))?;
+        let (data, width, height) = crate::drawing::images::normalize_image_bytes(&bytes)?;
+        c.insert_image_payload(data, width, height);
+        Ok(Some([width, height]))
+    })
+    .await
+    .map_err(|e| format!("Image task failed: {e}"))?
+}
+
+/// Read an image from the Windows clipboard (PNG, DIBV5 or DIB) and insert it
+/// into the active canvas.
+#[tauri::command]
+pub async fn insert_clipboard_image(controller: Ctl<'_>) -> Result<[u32; 2], String> {
+    let c = controller.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || -> Result<[u32; 2], String> {
+        let img = crate::platform::windows::get_clipboard_image()
+            .ok_or_else(|| "The clipboard does not contain an image".to_string())?;
+        let data = crate::drawing::images::rgba_to_png_base64(img.width, img.height, &img.rgba)?;
+        c.insert_image_payload(data, img.width, img.height);
+        Ok([img.width, img.height])
+    })
+    .await
+    .map_err(|e| format!("Image task failed: {e}"))?
+}
+
+/// Move the active canvas history to the state with `target` undo steps.
+#[tauri::command]
+pub fn history_jump(controller: Ctl<'_>, target: u32) {
+    controller.history_jump(target as usize);
+}
+
 #[tauri::command]
 pub fn selection_action(
     controller: Ctl<'_>,

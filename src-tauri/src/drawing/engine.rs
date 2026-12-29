@@ -547,6 +547,17 @@ fn canvas_text_used(c: &Canvas) -> usize {
         .fold(0usize, usize::saturating_add)
 }
 
+/// Total embedded image payload bytes currently stored on one canvas.
+fn canvas_image_bytes_used(c: &Canvas) -> usize {
+    c.objects
+        .iter()
+        .map(|o| match &o.geometry {
+            ObjectGeometry::Image(img) => img.payload_len(),
+            _ => 0,
+        })
+        .fold(0usize, usize::saturating_add)
+}
+
 fn full_canvas_toast() -> EngineEvent {
     EngineEvent::Toast(format!(
         "Canvas is full ({MAX_CANVAS_OBJECTS} objects): delete something before adding more"
@@ -1521,6 +1532,32 @@ impl Engine {
         vec![EngineEvent::ParamsChanged(Box::new(self.params.clone()))]
     }
 
+    /// Apply a saved tool preset atomically: tool (finishing any text edit via
+    /// the normal tool-change path), colour, size, opacity and smoothing,
+    /// followed by a single `ParamsChanged` event.
+    pub fn apply_tool_preset(
+        &mut self,
+        tool: ToolKind,
+        color: [u8; 3],
+        size: f32,
+        opacity: f32,
+        smoothing: f32,
+    ) -> Vec<EngineEvent> {
+        let mut events = Vec::new();
+        if self.params.tool != tool {
+            events.extend(self.on_tool_changed(tool));
+            self.params.tool = tool;
+        }
+        self.params.color = color;
+        self.params.size = size.clamp(0.5, 240.0);
+        self.params.opacity = opacity.clamp(0.05, 1.0);
+        self.params.smoothing = smoothing.clamp(0.0, 1.0);
+        self.remember_color(color);
+        self.dirty = true;
+        events.push(EngineEvent::ParamsChanged(Box::new(self.params.clone())));
+        events
+    }
+
     pub fn toggle_grid(&mut self) -> Vec<EngineEvent> {
         self.params.grid_enabled = !self.params.grid_enabled;
         self.dirty = true;
@@ -1794,6 +1831,64 @@ impl Engine {
         vec![EngineEvent::DocumentChanged { canvas }]
     }
 
+    /// Insert a validated base64 image payload centred on `center`. The image
+    /// keeps its aspect ratio and is scaled down to fit within `max_extent`
+    /// canvas pixels (never upscaled). Selection moves to the new image and
+    /// the insertion is one undo step.
+    pub fn insert_image(
+        &mut self,
+        data: String,
+        width: u32,
+        height: u32,
+        center: Point,
+        max_extent: f32,
+    ) -> Vec<EngineEvent> {
+        if let Err(e) = crate::drawing::images::validate_payload(&data, width, height) {
+            return vec![EngineEvent::Toast(format!("Image not inserted: {e}"))];
+        }
+        let canvas = self.active;
+        let fallback_color = self.params.color;
+        let c = self.canvas_mut(canvas);
+        if !c.has_object_capacity(1) {
+            return vec![full_canvas_toast()];
+        }
+        if canvas_image_bytes_used(c).saturating_add(data.len()) > MAX_CANVAS_IMAGE_BYTES {
+            return vec![EngineEvent::Toast(
+                "Canvas image budget exceeded: delete an existing image first".into(),
+            )];
+        }
+        let max_extent = if max_extent.is_finite() && max_extent > 32.0 {
+            max_extent
+        } else {
+            640.0
+        };
+        let w0 = width as f32;
+        let h0 = height as f32;
+        let fit = (max_extent / w0.max(h0).max(1.0)).min(1.0);
+        let w = (w0 * fit).max(8.0);
+        let h = (h0 * fit).max(8.0);
+        let rect = Rect::from_xywh(center.x - w / 2.0, center.y - h / 2.0, w, h);
+        let id = c.alloc_id();
+        let obj = Object::new(
+            id,
+            ObjectGeometry::Image(ImageData {
+                rect,
+                width,
+                height,
+                data,
+            }),
+            fallback_color,
+            1.0,
+        );
+        let before = c.objects.clone();
+        c.objects.push(obj);
+        c.record_before(before);
+        c.selected.clear();
+        c.selected.push(id);
+        self.dirty = true;
+        vec![EngineEvent::DocumentChanged { canvas }]
+    }
+
     /// Quick actions on the selection (all objects when nothing is selected).
     pub fn apply_selection_action(&mut self, action: SelectionAction) -> Vec<EngineEvent> {
         let canvas = self.active;
@@ -1838,6 +1933,30 @@ impl Engine {
             | SelectionAction::DistributeHorizontal
             | SelectionAction::DistributeVertical => {
                 changed = align_or_distribute(c, &selected, action);
+            }
+            SelectionAction::BringForward | SelectionAction::SendBackward => {
+                // One z-order step per call, preserving the relative order of
+                // multi-selected objects (bubble-sort style, into the selection).
+                let n = c.objects.len();
+                if action == SelectionAction::BringForward {
+                    for i in (0..n.saturating_sub(1)).rev() {
+                        if selected.contains(&c.objects[i].id)
+                            && !selected.contains(&c.objects[i + 1].id)
+                        {
+                            c.objects.swap(i, i + 1);
+                            changed += 1;
+                        }
+                    }
+                } else {
+                    for i in 1..n {
+                        if selected.contains(&c.objects[i].id)
+                            && !selected.contains(&c.objects[i - 1].id)
+                        {
+                            c.objects.swap(i - 1, i);
+                            changed += 1;
+                        }
+                    }
+                }
             }
             _ => {
                 let mut points_used = canvas_points_used(c);
@@ -1989,6 +2108,56 @@ impl Engine {
                 c.touch_revision();
             }
             changed
+        };
+        if changed {
+            self.dirty = true;
+            events.push(EngineEvent::DocumentChanged { canvas: active });
+        }
+        events
+    }
+
+    /// Move the active canvas history to the state with `target_undo_depth`
+    /// undo steps available (0 = the oldest retained state). Undoes or redoes
+    /// as many steps as needed and records a single DocumentChanged event when
+    /// anything changed; out-of-range targets are clamped.
+    pub fn history_jump(&mut self, target_undo_depth: usize) -> Vec<EngineEvent> {
+        self.shape_choice = None;
+        let mut events = self.finish_text_edit(true);
+        events.extend(self.finish_gesture_gracefully(&NoScreen));
+        self.cancel_gesture();
+        let active = self.active;
+        let changed = {
+            let c = self.canvas_mut(active);
+            // Clamp to the reachable range [0, undo + redo].
+            let target = target_undo_depth.min(c.history.undo_depth() + c.history.redo_depth());
+            let mut any = false;
+            let mut guard = 0usize;
+            while c.history.undo_depth() > target && guard < MAX_CANVAS_OBJECTS.max(1) {
+                let live_marker = c.next_marker;
+                let mut scene = SceneSnapshot::new(std::mem::take(&mut c.objects), live_marker);
+                if !c.history.undo_scene(&mut scene) {
+                    break;
+                }
+                c.objects = scene.objects;
+                c.next_marker = live_marker.max(scene.next_marker).max(1);
+                any = true;
+                guard += 1;
+            }
+            while c.history.undo_depth() < target && guard < MAX_CANVAS_OBJECTS.max(1) {
+                let mut scene = SceneSnapshot::new(std::mem::take(&mut c.objects), c.next_marker);
+                if !c.history.redo_scene(&mut scene) {
+                    break;
+                }
+                c.objects = scene.objects;
+                c.next_marker = scene.next_marker.max(1);
+                any = true;
+                guard += 1;
+            }
+            if any {
+                c.selected.clear();
+                c.touch_revision();
+            }
+            any
         };
         if changed {
             self.dirty = true;
@@ -5968,6 +6137,10 @@ pub enum SelectionAction {
     DistributeHorizontal,
     /// Spread three or more selected objects evenly between the topmost and bottommost edges.
     DistributeVertical,
+    /// Move each selected object one step forward in z-order.
+    BringForward,
+    /// Move each selected object one step backward in z-order.
+    SendBackward,
 }
 
 fn regular_polygon_vertices(
@@ -6291,6 +6464,8 @@ fn transformed_geometry(
         },
         SelectionAction::BringToFront
         | SelectionAction::SendToBack
+        | SelectionAction::BringForward
+        | SelectionAction::SendBackward
         | SelectionAction::AlignLeft
         | SelectionAction::AlignCenter
         | SelectionAction::AlignRight

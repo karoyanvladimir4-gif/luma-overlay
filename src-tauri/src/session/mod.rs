@@ -8,8 +8,8 @@
 use crate::config::storage::write_atomic;
 use crate::drawing::engine::CanvasKind;
 use crate::drawing::limits::{
-    MAX_CANVAS_OBJECTS, MAX_CANVAS_POINTS, MAX_CANVAS_TEXT_BYTES, MAX_FONT_FAMILY_LEN,
-    MAX_MARKER_COUNTER, MAX_OBJECT_ID, MAX_SESSION_ZOOM, MAX_STROKE_POINTS,
+    MAX_CANVAS_IMAGE_BYTES, MAX_CANVAS_OBJECTS, MAX_CANVAS_POINTS, MAX_CANVAS_TEXT_BYTES,
+    MAX_FONT_FAMILY_LEN, MAX_MARKER_COUNTER, MAX_OBJECT_ID, MAX_SESSION_ZOOM, MAX_STROKE_POINTS,
     MAX_TEXT_BYTES as MAX_TEXT_OBJECT_BYTES, MIN_SESSION_ZOOM,
 };
 use crate::drawing::objects::Object;
@@ -247,6 +247,7 @@ fn validate_canvas(
     let mut ids: HashSet<u64> = HashSet::with_capacity(canvas.objects.len());
     let mut total_points = 0usize;
     let mut total_text = 0usize;
+    let mut total_images = 0usize;
     for o in &canvas.objects {
         let invalid = || {
             format!(
@@ -388,7 +389,24 @@ fn validate_canvas(
                     return Err(invalid());
                 }
             }
+            ObjectGeometry::Image(img) => {
+                if !valid_rect(&img.rect)
+                    || crate::drawing::images::validate_payload(&img.data, img.width, img.height)
+                        .is_err()
+                {
+                    return Err(invalid());
+                }
+                total_images = total_images.saturating_add(img.data.len());
+            }
         }
+    }
+    if total_images > MAX_CANVAS_IMAGE_BYTES {
+        return Err(canvas_limits_error(
+            label,
+            "image bytes",
+            total_images,
+            MAX_CANVAS_IMAGE_BYTES,
+        ));
     }
     if total_points > MAX_CANVAS_POINTS {
         return Err(canvas_limits_error(
@@ -485,6 +503,7 @@ fn sanitize_canvas_for_save(c: &mut SessionCanvas) {
     let mut seen: HashSet<u64> = HashSet::with_capacity(c.objects.len());
     let mut points_left = MAX_CANVAS_POINTS;
     let mut text_left = MAX_CANVAS_TEXT_BYTES;
+    let mut image_left = MAX_CANVAS_IMAGE_BYTES;
     let mut kept = 0usize;
     c.objects.retain_mut(|o| {
         if kept >= MAX_SESSION_OBJECTS || o.id == 0 || o.id > MAX_OBJECT_ID || !seen.insert(o.id) {
@@ -587,6 +606,22 @@ fn sanitize_canvas_for_save(c: &mut SessionCanvas) {
                 r.start.y = clamp_coord(r.start.y);
                 r.end.x = clamp_coord(r.end.x);
                 r.end.y = clamp_coord(r.end.y);
+            }
+            ObjectGeometry::Image(img) => {
+                // Images cannot be repaired losslessly: drop objects whose
+                // payload or metadata are invalid or exceed the canvas budget.
+                if crate::drawing::images::validate_payload(&img.data, img.width, img.height)
+                    .is_err()
+                {
+                    return false;
+                }
+                clamp_rect(&mut img.rect);
+                img.rect.w = img.rect.w.max(8.0);
+                img.rect.h = img.rect.h.max(8.0);
+                if img.data.len() > image_left {
+                    return false;
+                }
+                image_left -= img.data.len();
             }
         }
         kept += 1;
@@ -1749,5 +1784,54 @@ mod tests {
         assert!(d.panel.objects.is_empty());
         assert!(validate_session(&d).is_ok());
         let _ = Point::new(0.0, 0.0);
+    }
+
+    #[test]
+    fn image_objects_round_trip_and_tampered_payloads_are_rejected() {
+        use crate::drawing::images::rgba_to_png_base64;
+        let data = rgba_to_png_base64(2, 2, &[255, 0, 0, 255].repeat(4)).unwrap();
+        let image = Object::new(
+            11,
+            crate::drawing::objects::ObjectGeometry::Image(crate::drawing::objects::ImageData {
+                rect: crate::drawing::geometry::Rect::from_xywh(10.0, 20.0, 64.0, 48.0),
+                width: 2,
+                height: 2,
+                data: data.clone(),
+            }),
+            [255, 255, 255],
+            1.0,
+        );
+        let mut d = SessionData::new("Image", 1_700_000_000_000);
+        d.desktop.objects = vec![image];
+        d.desktop.next_id = 12;
+        validate_session(&d).unwrap();
+        let json = serde_json::to_string(&d).unwrap();
+        let back: SessionData = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.desktop.objects.len(), 1);
+        assert!(matches!(
+            &back.desktop.objects[0].geometry,
+            crate::drawing::objects::ObjectGeometry::Image(img) if img.data == data
+        ));
+
+        // Corrupt base64 payload: validation fails and sanitisation drops it.
+        let mut bad = d.clone();
+        if let crate::drawing::objects::ObjectGeometry::Image(img) =
+            &mut bad.desktop.objects[0].geometry
+        {
+            img.data = "!!! not base64 !!!".into();
+        }
+        assert!(validate_session(&bad).is_err());
+        let mut lossy = bad;
+        crate::session::sanitize_session_for_save(&mut lossy);
+        assert!(lossy.desktop.objects.is_empty());
+
+        // Oversized dimensions are rejected too.
+        let mut dims = d.clone();
+        if let crate::drawing::objects::ObjectGeometry::Image(img) =
+            &mut dims.desktop.objects[0].geometry
+        {
+            img.width = 9000;
+        }
+        assert!(validate_session(&dims).is_err());
     }
 }

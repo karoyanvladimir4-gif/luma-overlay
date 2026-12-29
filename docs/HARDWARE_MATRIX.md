@@ -1,7 +1,7 @@
 # Hardware / OS verification matrix
 
 This matrix is the supported and measured environment checklist for Luma
-Overlay 1.2.1. Items marked **measured** were exercised on the build machine
+Overlay 1.2.2. Items marked **measured** were exercised on the build machine
 (Windows 11, 1920×1080, mixed 125 % DPI); items marked **automated** have
 deterministic unit/integration coverage; items marked **manual** require real
 hardware or a clean VM and must be signed off before a public release.

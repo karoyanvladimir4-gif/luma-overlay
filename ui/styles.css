@@ -1528,3 +1528,12 @@ html.eff-compact .sidebar-foot { padding-top: 10px; }
   #modal-root .cheat-sheet { display: grid !important; grid-template-columns: 1fr 1fr !important; max-height: none !important; overflow: visible !important; border: 0 !important; background: #fff !important; }
   #modal-root .modal-actions, #modal-root .modal > p { display: none !important; }
 }
+
+/* 1.2.2 additions: preset shortcut hint, history list, what's new */
+.preset-key { font-size: 10px; opacity: 0.65; margin-left: 4px; font-variant-numeric: tabular-nums; }
+.history-list { display: flex; flex-direction: column; gap: 4px; max-height: 46vh; overflow: auto; margin: 12px 0 4px; padding-right: 4px; }
+.history-item { display: flex; align-items: center; justify-content: space-between; gap: 10px; width: 100%; text-align: left; padding: 9px 12px; border-radius: 10px; border: 1px solid var(--border); background: var(--surface); color: var(--text); font: inherit; font-size: 13px; cursor: pointer; }
+.history-item:hover { border-color: var(--accent); }
+.history-item.current { border-color: var(--accent); background: var(--accent-soft, var(--surface-2)); font-weight: 650; }
+.whats-new-list { margin: 12px 0 4px; padding-left: 20px; display: flex; flex-direction: column; gap: 8px; line-height: 1.5; }
+.whats-new-list li::marker { color: var(--accent); }

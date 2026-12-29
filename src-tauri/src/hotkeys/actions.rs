@@ -59,6 +59,24 @@ pub enum HotkeyAction {
     ToolRuler,
     ToolColorPicker,
     ToolScreenshot,
+    #[serde(rename = "preset_1")]
+    Preset1,
+    #[serde(rename = "preset_2")]
+    Preset2,
+    #[serde(rename = "preset_3")]
+    Preset3,
+    #[serde(rename = "preset_4")]
+    Preset4,
+    #[serde(rename = "preset_5")]
+    Preset5,
+    #[serde(rename = "preset_6")]
+    Preset6,
+    #[serde(rename = "preset_7")]
+    Preset7,
+    #[serde(rename = "preset_8")]
+    Preset8,
+    #[serde(rename = "preset_9")]
+    Preset9,
 }
 
 /// When an action is allowed to fire.
@@ -134,6 +152,15 @@ pub const CATALOG: &[ActionMeta] = &[
     ActionMeta { action: HotkeyAction::ToolRuler, id: "tool_ruler", group: "Tools", label: "Ruler & measure", description: "Measure pixel distance and angle on screen.", scope: ActionScope::ActiveOnly, default_binding: None, holdable: false },
     ActionMeta { action: HotkeyAction::ToolColorPicker, id: "tool_color_picker", group: "Tools", label: "Color picker", description: "Pick a colour from anywhere on screen.", scope: ActionScope::ActiveOnly, default_binding: None, holdable: false },
     ActionMeta { action: HotkeyAction::ToolScreenshot, id: "tool_screenshot", group: "Tools", label: "Screenshot region", description: "Capture a rectangular screen region to a PNG file.", scope: ActionScope::ActiveOnly, default_binding: None, holdable: false },
+    ActionMeta { action: HotkeyAction::Preset1, id: "preset_1", group: "Presets", label: "Apply preset 1", description: "Apply a saved tool preset (tool, colour, size, opacity and smoothing).", scope: ActionScope::ActiveOnly, default_binding: Some("Ctrl+1"), holdable: false },
+    ActionMeta { action: HotkeyAction::Preset2, id: "preset_2", group: "Presets", label: "Apply preset 2", description: "Apply a saved tool preset (tool, colour, size, opacity and smoothing).", scope: ActionScope::ActiveOnly, default_binding: Some("Ctrl+2"), holdable: false },
+    ActionMeta { action: HotkeyAction::Preset3, id: "preset_3", group: "Presets", label: "Apply preset 3", description: "Apply a saved tool preset (tool, colour, size, opacity and smoothing).", scope: ActionScope::ActiveOnly, default_binding: Some("Ctrl+3"), holdable: false },
+    ActionMeta { action: HotkeyAction::Preset4, id: "preset_4", group: "Presets", label: "Apply preset 4", description: "Apply a saved tool preset (tool, colour, size, opacity and smoothing).", scope: ActionScope::ActiveOnly, default_binding: Some("Ctrl+4"), holdable: false },
+    ActionMeta { action: HotkeyAction::Preset5, id: "preset_5", group: "Presets", label: "Apply preset 5", description: "Apply a saved tool preset (tool, colour, size, opacity and smoothing).", scope: ActionScope::ActiveOnly, default_binding: Some("Ctrl+5"), holdable: false },
+    ActionMeta { action: HotkeyAction::Preset6, id: "preset_6", group: "Presets", label: "Apply preset 6", description: "Apply a saved tool preset (tool, colour, size, opacity and smoothing).", scope: ActionScope::ActiveOnly, default_binding: Some("Ctrl+6"), holdable: false },
+    ActionMeta { action: HotkeyAction::Preset7, id: "preset_7", group: "Presets", label: "Apply preset 7", description: "Apply a saved tool preset (tool, colour, size, opacity and smoothing).", scope: ActionScope::ActiveOnly, default_binding: Some("Ctrl+7"), holdable: false },
+    ActionMeta { action: HotkeyAction::Preset8, id: "preset_8", group: "Presets", label: "Apply preset 8", description: "Apply a saved tool preset (tool, colour, size, opacity and smoothing).", scope: ActionScope::ActiveOnly, default_binding: Some("Ctrl+8"), holdable: false },
+    ActionMeta { action: HotkeyAction::Preset9, id: "preset_9", group: "Presets", label: "Apply preset 9", description: "Apply a saved tool preset (tool, colour, size, opacity and smoothing).", scope: ActionScope::ActiveOnly, default_binding: Some("Ctrl+9"), holdable: false },
 ];
 
 pub fn meta(action: HotkeyAction) -> &'static ActionMeta {

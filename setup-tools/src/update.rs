@@ -1203,7 +1203,7 @@ mod tests {
         assert!(bad_sig.verify_signature().is_err());
 
         let mut tampered_version = m.clone();
-        tampered_version.version = "1.2.1".into();
+        tampered_version.version = "1.2.2".into();
         assert!(tampered_version.verify_signature().is_err());
 
         let mut tampered_url = m.clone();

@@ -1,4 +1,4 @@
-# Luma Overlay 1.2.1
+# Luma Overlay 1.2.2
 
 [**English**](README.md) · **Русский**
 
@@ -6,20 +6,23 @@
 
 Вся логика отрисовки, ввода, горячих клавиш, окон, локализации, сессий и экспорта написана на **Rust**. Интерфейс настроек — лёгкая оболочка на Tauri 2 (WebView2), которая только отображает состояние и отправляет команды; в оверлее браузер не участвует.
 
-> **Нумерация версий.** Актуальный выпуск — **1.2.1** (редизайн интерфейса Draft Light + 50 инженерных практик поверх 1.2.0/1.2.1). Версия приложения, установщика, манифестов и документации — `1.2.1`.
+> **Нумерация версий.** Актуальный выпуск — **1.2.2** (панель продуктивности: изображения, история, водяные знаки, пресеты и экспорт v2 поверх Draft Light из 1.2.1). Версия приложения, установщика, манифестов и документации — `1.2.2`.
 
 ![Luma Overlay — Overview (Draft Light)](docs/screenshots/overview-light.png)
 
-## Что нового в 1.2.1
+## Что нового в 1.2.2
 
-- **UI Draft Light.** Новый визуальный язык окна настроек: светлая «чертёжная» тема с хвойной боковой панелью и hero-блоком, лаймовыми метками, шрифтами Unbounded + Golos Text (self-hosted, OFL) и поддержкой светлой, тёмной и пользовательской тем. Переработаны все 11 страниц, мастер первого запуска, Command Palette, модальные окна и тосты; дизайн-система описана в [DESIGN.md](DESIGN.md).
-- **Рендер.** Слоистый `SceneCache` (`base` + `objects_layer` + композит), dirty-rect презентация через `UpdateLayeredWindowIndirect`/`prcDirty`, AVX2/SSE2 swizzle и заливка, revision-счётчик сцены, пространственный индекс, LRU-кэши по байтам, инкрементальный smooth-путь и предпросмотр spotlight без отключения кэша.
-- **Win32 и память.** Цикл оверлея на `MsgWaitForMultipleObjectsEx` с дедлайнами (без `WM_TIMER`), `SetWinEventHook` для цели Above-app, адаптивный watchdog хоткеев, кэш курсоров, prewarm pixmap/DIB и текстовых layout'ов, освобождение тёплых буферов через 10 минут простоя и при нехватке памяти.
-- **Надёжность и поставка.** Атомарная запись настроек с `MoveFileExW(REPLACE_EXISTING | WRITE_THROUGH)` и повторами, ротация трёх резервных копий, подписанный срок действия манифеста обновления (Ed25519, `not_after_unix_ms`), golden-image/property/soak/fault-тесты, бенчмарки с CI-порогом 20 %.
-- **Локализация.** 13 языков, **933 ключа** в каждом, включая серверные сообщения Rust и подсказки; проверка `node scripts/audit-i18n.cjs` запускается в CI.
-- **Документация.** [docs/CHANGELOG.md](docs/CHANGELOG.md), [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/TESTING.md](docs/TESTING.md), [docs/HARDWARE_MATRIX.md](docs/HARDWARE_MATRIX.md), [docs/RELEASE_CHECKLIST.md](docs/RELEASE_CHECKLIST.md).
+- **Изображения как объекты.** Вставка PNG/JPEG/BMP из файла или прямо из буфера обмена (`Overview → Image from file… / Paste image`, палитра команд). Картинка ведёт себя как обычный объект: перемещение, масштабирование за маркеры, поворот, порядок, копирование/вставка, Undo/Redo. Содержимое хранится в сессии `.luma` (base64 PNG), ограничено по размерам (до 4096 px, 16 Мп, 24 МБ на холст) и кэшируется в декодированном виде.
+- **История с переходом к шагу.** `Overview → History…` показывает все шаги активного холста (undo + redo) и позволяет прыгнуть в любой одним вызовом; Undo/Redo продолжают работать.
+- **Экспорт v2.** BMP без потерь, PNG-метаданные DPI (`pHYs`: Off/72/96/150/300/600), шаблоны имён файлов с токенами `{date}`, `{time}`, `{datetime}`, `{format}`, `{width}`, `{height}`, `{scale}`, подпапки по дате `YEAR/YEAR-MM-DD`, водяной знак с токенами в правом нижнем углу, копирование области экрана и скриншотов в буфер обмена.
+- **Пресеты инструментов 1–9.** Пресеты хранятся в настройках, применяются кликом или глобальными `Ctrl+1 … Ctrl+9` (активны при показанном оверлее); старые локальные пресеты автоматически переносятся.
+- **Выравнивание, распределение и порядок.** 6 режимов выравнивания, распределение по горизонтали/вертикали, пошаговые «Bring forward / Send backward».
+- **Профили настроек, сброс страниц, шпаргалка.** Экспорт/импорт JSON-профиля настроек, сброс отдельной страницы, печатная шпаргалка по горячим клавишам.
+- **Окно «Что нового»** после обновления версии (повторно — `Advanced → What's new`).
+- **Производительность.** LUT-преобразование premultiplied→straight RGBA в экспорте PNG и буфере обмена (12.1 мс → 2.2 мс на 1080p), ускоренная конвертация BGRA для скриншотов, новый бенчмарк `export.unpremultiply 1080p`.
+- **Локализация и UI.** 13 языков, **968 ключей** в каждом, палитра команд — **92** команды; сохранены Draft Light, слоистый `SceneCache`, dirty-rect презентация и профили производительности из 1.2.1.
 
-Архив изменений 1.2.0 и 1.0.x — в [docs/CHANGELOG.md](docs/CHANGELOG.md).
+Архив изменений 1.2.1, 1.2.0 и 1.0.x — в [docs/CHANGELOG.md](docs/CHANGELOG.md).
 
 ## Скриншоты
 
@@ -57,10 +60,10 @@
 ### Настройки, локализация и диагностика
 
 - **11 страниц настроек:** Overview, General, Language, Overlay, Drawing, Mouse & Touchpad, Hotkeys, Appearance, Performance, Export, Advanced.
-- **Command Palette (`Ctrl+K`):** 86 команд — переходы по разделам, действия, инструменты, выравнивание, режимы мыши, языки; нечёткий поиск, история, управление `↑`/`↓`/`Enter`/`Esc`.
+- **Command Palette (`Ctrl+K`):** 92 команд — переходы по разделам, действия, инструменты, выравнивание, режимы мыши, языки; нечёткий поиск, история, управление `↑`/`↓`/`Enter`/`Esc`.
 - **Печатная шпаргалка по горячим клавишам:** все назначенные сочетания, сгруппированные по действиям, с готовым макетом для печати.
 - **Мастер первого запуска** (4 шага, пропускаемый): язык → режим активации и запись клавиши → автозапуск → шпаргалка и кнопка «Начать рисование». Повторно открывается через `General → Setup wizard` или `--wizard`.
-- **Локализация на 13 языков:** English (`en`), Հայերեն (`hy`), Русский (`ru`), Deutsch (`de`), Français (`fr`), Español (`es`), Italiano (`it`), Português (`pt`), Polski (`pl`), Türkçe (`tr`), 简体中文 (`zh-CN`), 日本語 (`ja`), 한국어 (`ko`). **933 ключа** в каждом языке; переключение без перезапуска, меню трея пересобирается, системный язык определяется через `GetUserDefaultUILanguage`. Подробности — [docs/LOCALIZATION.md](docs/LOCALIZATION.md).
+- **Локализация на 13 языков:** English (`en`), Հայերեն (`hy`), Русский (`ru`), Deutsch (`de`), Français (`fr`), Español (`es`), Italiano (`it`), Português (`pt`), Polski (`pl`), Türkçe (`tr`), 简体中文 (`zh-CN`), 日本語 (`ja`), 한국어 (`ko`). **968 ключей** в каждом языке; переключение без перезапуска, меню трея пересобирается, системный язык определяется через `GetUserDefaultUILanguage`. Подробности — [docs/LOCALIZATION.md](docs/LOCALIZATION.md).
 - **Сессии `.luma`:** сохранение/загрузка/удаление обоих холстов (desktop + panel), аварийное автосохранение и баннер **Session recovery** после сбоя.
 - **Text-to-Shape DSL:** `rect`, `circle`, `ellipse`, `line`, `arrow`, `triangle`, `polygon`, `roundrect` с цветом/толщиной/заливкой; ошибки с номером строки; вся партия — один шаг Undo.
 - **Цвета:** до 20 недавних цветов, копирование HEX / RGB / HSL.
@@ -75,17 +78,17 @@
 
 | Артефакт | Назначение |
 |---|---|
-| `Luma-Overlay-1.2.1.exe` | Портативный/обычный exe приложения (`--portable` хранит данные рядом с exe). |
-| `Luma-Overlay-1.2.1-Setup-x64.exe` | Установщик NSIS (13 языков, выбор языка). |
+| `Luma-Overlay-1.2.2.exe` | Портативный/обычный exe приложения (`--portable` хранит данные рядом с exe). |
+| `Luma-Overlay-1.2.2-Setup-x64.exe` | Установщик NSIS (13 языков, выбор языка). |
 | `INSTALL.exe` | Нативный установщик: проверка системы, установка в `%LOCALAPPDATA%\Luma Overlay`, ярлыки, автозапуск, запись в «Приложения и возможности». |
 | `UPDATE.exe` | Обновление с проверкой подписи/SHA-256, резервной копией и откатом. |
 | `UNINSTALL.exe` | Полное удаление с опциональным бэкапом данных и самоперезапуском из временной папки. |
-| `Luma-Overlay-1.2.1.lpk`, `latest.json` | Офлайн-пакет и подписанный манифест обновления (Ed25519). |
+| `Luma-Overlay-1.2.2.lpk`, `latest.json` | Офлайн-пакет и подписанный манифест обновления (Ed25519). |
 | `SHA256SUMS.txt`, `sbom.cdx.json`, `LICENSE`, `THIRD_PARTY_NOTICES.md` | Контрольные суммы, SBOM, лицензии. |
 
 Релизная сборка **fail-closed**: для неё обязательны секреты репозитория `WINDOWS_CERTIFICATE_BASE64`, `WINDOWS_CERTIFICATE_PASSWORD`, `LUMA_UPDATE_PUBLIC_KEY_HEX`, `LUMA_UPDATE_SIGNING_KEY` (подпись Authenticode + подпись манифеста). Без них workflow завершится ошибкой — неподписанные сборки не публикуются. Чек-лист — [docs/RELEASE_CHECKLIST.md](docs/RELEASE_CHECKLIST.md).
 
-1. Запустите `Luma-Overlay-1.2.1-Setup-x64.exe` или `INSTALL.exe` и следуйте шагам (права администратора не нужны).
+1. Запустите `Luma-Overlay-1.2.2-Setup-x64.exe` или `INSTALL.exe` и следуйте шагам (права администратора не нужны).
 2. При первом запуске откроется **мастер настройки**: язык, режим Hold/Toggle и клавиша, автозапуск.
 3. Обновление — `UPDATE.exe` (ярлык «Update Luma Overlay»); журналы — в `<установка>\logs\install.log` и `update.log`.
 4. Удаление — «Параметры → Приложения», ярлык «Uninstall Luma Overlay» или `UNINSTALL.exe --silent`.
@@ -217,7 +220,7 @@ luma-overlay.exe [options]
 │                             пересобирается scripts/build-distribution.ps1
 ├─ ui/                        окно настроек: HTML/CSS/JS без сборщика, шрифты Unbounded + Golos Text (OFL)
 │  └─ tests/                  Node-тесты UI и i18n
-├─ locales/                   13 JSON-локалей (933 ключа каждая)
+├─ locales/                   13 JSON-локалей (968 ключей каждая)
 ├─ scripts/                   сборка, E2E/аудиты, i18n, SBOM, notices, бенчмарки, подпись
 ├─ benchmarks/baseline.json   baseline для CI-гейта регрессий (20 %)
 ├─ docs/                      ARCHITECTURE, TESTING, CHANGELOG, MIGRATION, LOCALIZATION,
@@ -267,9 +270,9 @@ powershell -File scripts\test-setup-gui.ps1
 
 ## Тестирование
 
-- **Rust (`luma-overlay`):** 498 тестов проходят, 1 длинный soak помечен `ignored` — модульные тесты (рендер/кэш/dirty-rect/spatial/память/perf/таблет/хоткеи/настройки/сессии/i18n, распознавание 112 фигур по матрице power × algo × base и др.), интеграционные `contracts` (4), `flows` (52), `backdrop` (6), `golden` (1), `property` (7), `short soak` (1), `tablet` (10).
+- **Rust (`luma-overlay`):** 509 тестов проходят, 1 длинный soak помечен `ignored` — модульные тесты (рендер/кэш/dirty-rect/spatial/память/perf/таблет/хоткеи/настройки/сессии/i18n, распознавание 112 фигур по матрице power × algo × base и др.), интеграционные `contracts` (4), `flows` (56), `backdrop` (6), `golden` (1), `property` (7), `short soak` (1), `tablet` (10).
 - **setup-tools:** 24 теста по умолчанию + 24 с фичами `test-hooks`; E2E-сценарии в песочнице (`scripts/test-setup-tools.cjs`) и GUI-сценарии (`scripts/test-setup-gui.ps1`).
-- **JS/UI:** 52 Node-теста (`node --test "ui/tests/*.test.cjs"`), синтаксис `ui/app.js`, i18n-аудит (933 ключа × 13 языков, плейсхолдеры, HTML-теги, серверные шаблоны) — PASS.
+- **JS/UI:** 52 Node-теста (`node --test "ui/tests/*.test.cjs"`), синтаксис `ui/app.js`, i18n-аудит (968 ключей × 13 языков, плейсхолдеры, HTML-теги, серверные шаблоны) — PASS.
 - **Бенчмарки:** `scripts/bench-check.cjs` сверяет 10 метрик с `benchmarks/baseline.json` и падает при регрессии > 20 %; на референсном ПК dirty swizzle 1080p ≈ 16.7 µs против 810.9 µs полного, cache-hit кадра с 240 объектами ≈ 112.8 µs против 11.45 ms полной сцены, экспорт PNG ≈ 34 ms / JPEG ≈ 82 ms.
 - **E2E и ресурсы:** `scripts/e2e-smoke.cjs` (реальный WebView2: 11 страниц, палитра, мастер, экспорт, сессии, хоткеи, i18n, CSP, soak) — PASS; `scripts/measure-handles.cjs` — рост GDI/USER-хэндлов в пределах порога, закрытие в трей освобождает WebView2.
 - **CI:** [`.github/workflows/ci.yml`](.github/workflows/ci.yml) запускает fmt, clippy, Rust-тесты, бенчмарки, soak, JS-тесты, i18n, cargo-deny/audit, сборку Tauri NSIS, setup-tools E2E/GUI, E2E smoke, портативный `--selfcheck`, SBOM и проверку артефактов.

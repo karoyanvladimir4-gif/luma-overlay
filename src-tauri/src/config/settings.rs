@@ -448,6 +448,54 @@ impl Default for OverlaySettings {
     }
 }
 
+/// Maximum number of saved tool presets (hotkeys Ctrl+1 … Ctrl+9 apply the
+/// first nine slots while the overlay is active).
+pub const MAX_TOOL_PRESETS: usize = 9;
+
+/// A saved tool configuration: tool, colour, size, opacity and smoothing.
+/// Applied with one click in the settings window or via the `Preset 1…9`
+/// hotkeys while drawing.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ToolPreset {
+    pub name: String,
+    pub tool: ToolKind,
+    pub color: String,
+    /// Stroke width in physical pixels (0.5 - 240).
+    pub size: f32,
+    /// Tool opacity (0.05 - 1.0).
+    pub opacity: f32,
+    /// Input smoothing (0 - 1).
+    pub smoothing: f32,
+}
+
+impl Default for ToolPreset {
+    fn default() -> Self {
+        Self {
+            name: "Preset".into(),
+            tool: ToolKind::Pen,
+            color: "#FF3B30".into(),
+            size: 4.0,
+            opacity: 0.95,
+            smoothing: 0.45,
+        }
+    }
+}
+
+impl ToolPreset {
+    fn sanitized(mut self, slot: usize) -> Self {
+        self.name = sanitize_metadata_text(&self.name, 40);
+        if self.name.trim().is_empty() {
+            self.name = format!("Preset {}", slot + 1);
+        }
+        self.color = normalize_color(&self.color, "#FF3B30");
+        self.size = clamp_finite(self.size, 0.5, 240.0, 4.0);
+        self.opacity = clamp_finite(self.opacity, 0.05, 1.0, 0.95);
+        self.smoothing = clamp_finite(self.smoothing, 0.0, 1.0, 0.45);
+        self
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DrawingSettings {
@@ -502,6 +550,8 @@ pub struct DrawingSettings {
     pub pen_tilt_enabled: bool,
     /// 1.2.0 tablet: ignore finger touches while the pen is in range.
     pub pen_palm_rejection: bool,
+    /// Saved one-click tool presets (slots 1–9 are bound to Ctrl+1 … Ctrl+9).
+    pub tool_presets: Vec<ToolPreset>,
 }
 
 impl Default for DrawingSettings {
@@ -545,6 +595,32 @@ impl Default for DrawingSettings {
             pen_barrel_pan: true,
             pen_tilt_enabled: true,
             pen_palm_rejection: true,
+            tool_presets: vec![
+                ToolPreset {
+                    name: "Red pen".into(),
+                    tool: ToolKind::Pen,
+                    color: "#FF3B30".into(),
+                    size: 4.0,
+                    opacity: 0.95,
+                    smoothing: 0.45,
+                },
+                ToolPreset {
+                    name: "Highlighter".into(),
+                    tool: ToolKind::Highlighter,
+                    color: "#FFD60A".into(),
+                    size: 18.0,
+                    opacity: 0.45,
+                    smoothing: 0.3,
+                },
+                ToolPreset {
+                    name: "Eraser".into(),
+                    tool: ToolKind::Eraser,
+                    color: "#FF3B30".into(),
+                    size: 24.0,
+                    opacity: 0.95,
+                    smoothing: 0.45,
+                },
+            ],
         }
     }
 }
@@ -716,7 +792,17 @@ pub struct ExportSettings {
     pub filename_template: String,
     /// Put exports into `<folder>/<YYYY>/<YYYY-MM-DD>/` date subfolders.
     pub date_subfolders: bool,
+    /// Burn a small caption strip into the bottom-right corner of exports.
+    pub watermark_enabled: bool,
+    /// Watermark caption. Tokens `{date}`, `{time}` and `{datetime}` expand
+    /// like in the file name template.
+    pub watermark_text: String,
+    /// Also place Screenshot region captures on the clipboard.
+    pub screenshot_copy_to_clipboard: bool,
 }
+
+pub const DEFAULT_WATERMARK_TEXT: &str = "Luma Overlay";
+pub const MAX_WATERMARK_LEN: usize = 120;
 
 /// Reset one named settings section to factory defaults in place. Returns
 /// `false` for an unknown section name (nothing changes). The General section
@@ -774,6 +860,9 @@ impl Default for ExportSettings {
             png_dpi: DEFAULT_PNG_DPI,
             filename_template: DEFAULT_FILENAME_TEMPLATE.into(),
             date_subfolders: false,
+            watermark_enabled: false,
+            watermark_text: DEFAULT_WATERMARK_TEXT.into(),
+            screenshot_copy_to_clipboard: true,
         }
     }
 }
@@ -1057,6 +1146,13 @@ impl AppSettings {
         };
         d.font_size = clamp_finite(d.font_size, 8.0, 300.0, 28.0);
         d.grid_size = clamp_finite(d.grid_size, 16.0, 512.0, 64.0);
+        d.tool_presets.truncate(MAX_TOOL_PRESETS);
+        let presets = std::mem::take(&mut d.tool_presets);
+        d.tool_presets = presets
+            .into_iter()
+            .enumerate()
+            .map(|(i, p)| p.sanitized(i))
+            .collect();
         d.auto_shape_hold_ms = d
             .auto_shape_hold_ms
             .clamp(AUTO_SHAPE_HOLD_MIN_MS, AUTO_SHAPE_HOLD_MAX_MS);
@@ -1133,6 +1229,10 @@ impl AppSettings {
             e.png_dpi = DEFAULT_PNG_DPI;
         }
         e.filename_template = sanitize_filename_template(&e.filename_template);
+        e.watermark_text = sanitize_metadata_text(&e.watermark_text, MAX_WATERMARK_LEN);
+        if e.watermark_text.trim().is_empty() {
+            e.watermark_text = DEFAULT_WATERMARK_TEXT.into();
+        }
         if let Some(region) = &mut e.region {
             region.width = clamp_finite(region.width, 1.0, 100_000.0, 100.0);
             region.height = clamp_finite(region.height, 1.0, 100_000.0, 100.0);
@@ -1653,6 +1753,56 @@ mod tests {
         let back: AppSettings = serde_json::from_str(&json).unwrap();
         assert_eq!(back.export.png_dpi, 300);
         assert_eq!(back.export.filename_template, "Lesson {date} {format}");
+
+        // Watermark and screenshot defaults + sanitisation.
+        let mut wm = AppSettings::default();
+        assert!(!wm.export.watermark_enabled);
+        assert_eq!(wm.export.watermark_text, DEFAULT_WATERMARK_TEXT);
+        assert!(wm.export.screenshot_copy_to_clipboard);
+        wm.export.watermark_text = "  \u{0007}  ".into();
+        wm.sanitize();
+        assert_eq!(wm.export.watermark_text, DEFAULT_WATERMARK_TEXT);
+        wm.export.watermark_text = format!("{}\u{0001}", "x".repeat(300));
+        wm.sanitize();
+        assert_eq!(wm.export.watermark_text.len(), MAX_WATERMARK_LEN);
+    }
+
+    #[test]
+    fn tool_presets_are_sanitized_capped_and_have_defaults() {
+        let mut s = AppSettings::default();
+        assert!(!s.drawing.tool_presets.is_empty());
+        assert!(s.drawing.tool_presets.len() <= MAX_TOOL_PRESETS);
+        let before = s.drawing.tool_presets.clone();
+        s.sanitize();
+        assert_eq!(s.drawing.tool_presets, before, "valid defaults are stable");
+
+        s.drawing.tool_presets = (0..20)
+            .map(|i| ToolPreset {
+                name: format!("  P{i}\u{0007}  "),
+                tool: ToolKind::Highlighter,
+                color: "nope".into(),
+                size: 9999.0,
+                opacity: -1.0,
+                smoothing: 9.0,
+            })
+            .collect();
+        s.sanitize();
+        assert_eq!(s.drawing.tool_presets.len(), MAX_TOOL_PRESETS);
+        let p = &s.drawing.tool_presets[0];
+        assert_eq!(p.name, "P0");
+        assert_eq!(p.color, "#FF3B30");
+        assert_eq!(p.size, 240.0);
+        assert_eq!(p.opacity, 0.05);
+        assert_eq!(p.smoothing, 1.0);
+        assert_eq!(p.tool, ToolKind::Highlighter);
+
+        let mut unnamed = AppSettings::default();
+        unnamed.drawing.tool_presets = vec![ToolPreset {
+            name: "   ".into(),
+            ..ToolPreset::default()
+        }];
+        unnamed.sanitize();
+        assert_eq!(unnamed.drawing.tool_presets[0].name, "Preset 1");
     }
 
     #[test]

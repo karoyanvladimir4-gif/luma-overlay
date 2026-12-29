@@ -1300,6 +1300,8 @@
           <div class="section-label" style="margin:14px 0 8px"><span>${esc(t("Shape & alignment", "Shape & alignment"))}</span></div>
           <div class="edit-grid">
             <button type="button" class="edit-btn" data-click="open-shapes">${window.ic("polygon", 16)} ${esc(t("Insert shape…", "Insert shape…"))}</button>
+            <button type="button" class="edit-btn" data-click="insert-image-file">${window.ic("screenshot", 16)} ${esc(t("Image from file…", "Image from file…"))}</button>
+            <button type="button" class="edit-btn" data-click="insert-clipboard-image">${window.ic("paste", 16)} ${esc(t("Paste image", "Paste image"))}</button>
             <button type="button" class="edit-btn" data-click="selection-action" data-action="straighten">${window.ic("pen", 16)} ${esc(t("Straighten", "Straighten"))}</button>
             <button type="button" class="edit-btn" data-click="selection-action" data-action="close_shape">${esc(t("Close shape", "Close shape"))}</button>
             <button type="button" class="edit-btn" data-click="selection-action" data-action="smooth">${esc(t("Smooth stroke", "Smooth stroke"))}</button>
@@ -1319,6 +1321,12 @@
             <button type="button" class="edit-btn" data-click="selection-action" data-action="align_bottom">${esc(t("Align bottom", "Align bottom"))}</button>
             <button type="button" class="edit-btn" data-click="selection-action" data-action="distribute_horizontal">${esc(t("Distribute horizontally", "Distribute horizontally"))}</button>
             <button type="button" class="edit-btn" data-click="selection-action" data-action="distribute_vertical">${esc(t("Distribute vertically", "Distribute vertically"))}</button>
+            <button type="button" class="edit-btn" data-click="selection-action" data-action="bring_forward">${esc(t("Bring forward", "Bring forward"))}</button>
+            <button type="button" class="edit-btn" data-click="selection-action" data-action="send_backward">${esc(t("Send backward", "Send backward"))}</button>
+          </div>
+          <div class="section-label" style="margin:14px 0 8px"><span>${esc(t("History", "History"))}</span><span class="label-actions">${esc(t("Jump to any step", "Jump to any step"))}</span></div>
+          <div class="edit-grid">
+            <button type="button" class="edit-btn" data-click="open-history">${window.ic("refresh", 16)} ${esc(t("History…", "History…"))}</button>
           </div>
         </div>
       </div>
@@ -1585,27 +1593,49 @@
   // -------------------------------------------------------------------------
   // Tool presets (stored locally, no backend needed)
   // -------------------------------------------------------------------------
-  // Presets live in localStorage (see docs): validate every record on load so a
-  // tampered or stale entry can never reach the backend unfiltered.
+  // Presets are stored in settings (drawing.tool_presets) so the global
+  // Ctrl+1 … Ctrl+9 hotkeys and the one-click chips share the same slots.
+  const MAX_TOOL_PRESETS = 9;
   function loadPresets() {
-    try {
-      const list = JSON.parse(localStorage.getItem("luma.tool_presets") || "[]");
-      return Core.sanitizePresets(list, TOOLS.map((t) => t.id));
-    } catch (e) {
-      return [];
-    }
+    const raw = (S.settings && S.settings.drawing && S.settings.drawing.tool_presets) || [];
+    return Core.sanitizePresets(raw, TOOLS.map((t) => t.id)).slice(0, MAX_TOOL_PRESETS);
   }
-  function savePresets(list) {
-    try { localStorage.setItem("luma.tool_presets", JSON.stringify(Core.sanitizePresets(list, TOOLS.map((t) => t.id)))); } catch (e) { /* storage full/denied */ }
+  async function savePresets(list) {
+    const clean = Core.sanitizePresets(list, TOOLS.map((t) => t.id)).slice(0, MAX_TOOL_PRESETS);
+    setPath(S.settings, "drawing.tool_presets", clean);
+    markSettingsEdited();
+    scheduleSettingsSave();
+    await flushSettings();
+  }
+  // One-time import of presets saved in localStorage by versions before 1.2.2.
+  async function migrateLegacyPresets() {
+    try {
+      if (localStorage.getItem("luma.presetsMigrated")) return;
+      localStorage.setItem("luma.presetsMigrated", "1");
+      const raw = JSON.parse(localStorage.getItem("luma.tool_presets") || "[]");
+      const legacy = Core.sanitizePresets(raw, TOOLS.map((t) => t.id));
+      if (!legacy.length) return;
+      const current = loadPresets();
+      const merged = Core.sanitizePresets([...legacy, ...current], TOOLS.map((t) => t.id)).slice(0, MAX_TOOL_PRESETS);
+      setPath(S.settings, "drawing.tool_presets", merged);
+      markSettingsEdited();
+      await flushSettings();
+    } catch (e) { /* storage denied or corrupt: keep the defaults */ }
+  }
+  function presetShortcut(i) {
+    return i < MAX_TOOL_PRESETS ? `Ctrl+${i + 1}` : "";
   }
   function presetsSection() {
     const presets = loadPresets();
     const chips = presets
-      .map((p, i) => `<span class="preset"><button type="button" class="chip" data-click="apply-preset" data-index="${i}" title="${esc(p.name)}">${esc(p.name)}</button><button type="button" class="chip x" data-click="delete-preset" data-index="${i}" title="${esc(t("Delete preset", "Delete preset"))}">×</button></span>`)
+      .map((p, i) => {
+        const key = presetShortcut(i);
+        return `<span class="preset"><button type="button" class="chip" data-click="apply-preset" data-index="${i}" title="${esc(key ? `${p.name} — ${key}` : p.name)}">${esc(p.name)}${key ? ` <span class="preset-key">${esc(key)}</span>` : ""}</button><button type="button" class="chip x" data-click="delete-preset" data-index="${i}" title="${esc(t("Delete preset", "Delete preset"))}">×</button></span>`;
+      })
       .join("");
     return `<div class="section-label">${esc(t("Tool presets", "Tool presets"))}</div>
       <div class="card">
-        ${rowHtml("Presets", "Save the current tool, colour, thickness, opacity and smoothing as a one-click preset. Presets are stored locally.", `<div class="row-control" style="flex-wrap:wrap;gap:6px">${chips}<button type="button" class="btn sm" data-click="save-preset">${window.ic("plus", 13)} ${esc(t("Save current", "Save current"))}</button></div>`)}
+        ${rowHtml("Presets", "Save the current tool, colour, thickness, opacity and smoothing as a one-click preset. Presets are stored in your settings; Ctrl+1 … Ctrl+9 apply the first nine while the overlay is active.", `<div class="row-control" style="flex-wrap:wrap;gap:6px">${chips}<button type="button" class="btn sm" data-click="save-preset">${window.ic("plus", 13)} ${esc(t("Save current", "Save current"))}</button></div>`)}
       </div>`;
   }
   async function saveCurrentPreset() {
@@ -1613,7 +1643,7 @@
     const list = loadPresets();
     const name = `${t(d.tool, d.tool)} ${Math.round(d.size)}px`;
     list.unshift({ name, tool: d.tool, color: d.color, size: d.size, opacity: d.opacity, smoothing: d.smoothing });
-    savePresets(list);
+    await savePresets(list);
     render(true);
     toast(tf("Preset saved: {name}", { name }));
   }
@@ -2025,6 +2055,8 @@
             ${rowHtml("Date subfolders", "Put exports into a YEAR/YEAR-MM-DD subfolder so long sessions stay organised.", switchHtml("export.date_subfolders", e.date_subfolders))}
             ${rowHtml("Save to folder", "Leave empty to use Pictures\\Luma Overlay. The file name follows the template above and never overwrites an existing file.", `<div class="row-control" style="gap:6px;width:100%"><input class="input" id="export-dir" style="flex:1;min-width:160px" type="text" data-set="export.directory" data-type="string" placeholder="${esc(S.boot.diagnostics.paths.default_export_dir)}" value="${esc(e.directory)}" spellcheck="false"><button type="button" class="btn" data-click="pick-folder">${window.ic("folder", 15)} Browse…</button><button type="button" class="btn ghost sm" data-click="default-folder">Default</button></div>`, { className: "stack" })}
             ${rowHtml("Reveal in Explorer after export", "Open File Explorer with the new image selected as soon as it is written.", switchHtml("export.open_folder_after_export", e.open_folder_after_export))}
+            ${rowHtml("Watermark", "Burn a small caption strip into the bottom-right corner of exported images. Tokens: {date}, {time}, {datetime}.", `<div class="row-control" style="flex-wrap:wrap;gap:8px">${switchHtml("export.watermark_enabled", e.watermark_enabled)}<input class="input" type="text" data-set="export.watermark_text" data-type="string" maxlength="120" value="${esc(e.watermark_text)}" spellcheck="false" ${e.watermark_enabled ? "" : "disabled"} style="min-width:170px;max-width:230px" aria-label="${esc(t("Watermark", "Watermark"))}"></div>`, { className: "stack" })}
+            ${rowHtml("Screenshot to clipboard", "Also put Screenshot region captures on the clipboard, ready to paste into a chat or document.", switchHtml("export.screenshot_copy_to_clipboard", e.screenshot_copy_to_clipboard))}
             <div class="card-head" style="padding-top:14px"><div class="card-title" style="font-size:13px">${esc(t("Quick export hotkey", "Quick export hotkey"))}</div><div class="card-sub">${quickExportHelpHtml()}</div></div>
           </div>
           <div class="btn-row" style="padding:2px 2px 0" id="export-actions">
@@ -2237,6 +2269,7 @@
           <button type="button" class="btn" data-click="collect-report">${window.ic("download", 15)} Collect report</button>
           <button type="button" class="btn" data-click="copy-diagnostics">${window.ic("copy", 15)} ${esc(t("Copy diagnostics", "Copy diagnostics"))}</button>
           <button type="button" class="btn" data-click="reload-ui">${window.ic("refresh", 15)} ${esc(t("Reload interface", "Reload interface"))}</button>
+          <button type="button" class="btn" data-click="whats-new">${window.ic("info", 15)} ${esc(t("What's new", "What's new"))}</button>
         </div>
       </div>
       <div class="section-label">${esc(t("selfcheck.title", "Self-check"))}</div>
@@ -2540,7 +2573,11 @@
     add("act:shapes", gAct, t("Insert shape…", "Insert shape…"), "", () => openShapesModal());
     add("act:straighten", gAct, t("Straighten", "Straighten"), "", () => runSelectionAction("straighten"));
     add("act:copy-region", gAct, t("Copy region to clipboard", "Copy region to clipboard"), "", () => invoke("copy_region_to_clipboard"));
-    ["align_left", "align_center", "align_right", "align_top", "align_middle", "align_bottom", "distribute_horizontal", "distribute_vertical"].forEach((action) => {
+    add("act:insert-image-file", gAct, t("Image from file…", "Image from file…"), "", () => insertImageFromFile());
+    add("act:insert-clipboard-image", gAct, t("Paste image", "Paste image"), "Ctrl+V", () => insertClipboardImage());
+    add("act:history", gAct, t("History…", "History…"), "", () => openHistoryModal());
+    add("act:whats-new", gAct, t("What's new", "What's new"), "", () => openWhatsNew());
+    ["align_left", "align_center", "align_right", "align_top", "align_middle", "align_bottom", "distribute_horizontal", "distribute_vertical", "bring_forward", "send_backward"].forEach((action) => {
       const label = SELECTION_ACTION_LABELS[action];
       add("act:" + action, gAct, t(label, label), "", () => runSelectionAction(action));
     });
@@ -2990,7 +3027,7 @@ Options: #RGB/#RRGGBB colour, w=width, fill, r=corner radius</pre>
         case "delete-preset": {
           const list = loadPresets();
           list.splice(Number(el.dataset.index), 1);
-          savePresets(list);
+          await savePresets(list);
           render(true);
           break;
         }
@@ -3027,6 +3064,31 @@ Options: #RGB/#RRGGBB colour, w=width, fill, r=corner radius</pre>
         }
         case "print-cheatsheet": {
           window.print();
+          break;
+        }
+        case "insert-image-file": {
+          await insertImageFromFile();
+          break;
+        }
+        case "insert-clipboard-image": {
+          await insertClipboardImage();
+          break;
+        }
+        case "open-history": {
+          openHistoryModal();
+          break;
+        }
+        case "history-jump": {
+          const target = Number(el.dataset.target);
+          closeModal();
+          if (Number.isFinite(target)) {
+            try { await invoke("history_jump", { target }); }
+            catch (e) { toast(String(e?.message || e).replace(/^Error:\s*/, ""), null, "warn"); }
+          }
+          break;
+        }
+        case "whats-new": {
+          openWhatsNew();
           break;
         }
         case "cycle-backdrop": {
@@ -3501,6 +3563,7 @@ Options: #RGB/#RRGGBB colour, w=width, fill, r=corner radius</pre>
     align_left: "Align left", align_center: "Align centre", align_right: "Align right",
     align_top: "Align top", align_middle: "Align middle", align_bottom: "Align bottom",
     distribute_horizontal: "Distribute horizontally", distribute_vertical: "Distribute vertically",
+    bring_forward: "Bring forward", send_backward: "Send backward",
   };
   const ALIGN_ACTIONS = new Set(["align_left", "align_center", "align_right", "align_top", "align_middle", "align_bottom"]);
   const DISTRIBUTE_ACTIONS = new Set(["distribute_horizontal", "distribute_vertical"]);
@@ -3521,6 +3584,59 @@ Options: #RGB/#RRGGBB colour, w=width, fill, r=corner radius</pre>
     } catch (e) {
       toast(String(e?.message || e).replace(/^Error:\s*/, ""), null, "warn");
     }
+  }
+  async function insertImageFromFile() {
+    try {
+      const res = await invoke("insert_image_file");
+      if (res) toast(tf("Image inserted: {w} × {h} px", { w: res[0], h: res[1] }));
+    } catch (e) {
+      toast(String(e?.message || e).replace(/^Error:\s*/, ""), null, "warn");
+    }
+  }
+  async function insertClipboardImage() {
+    try {
+      const res = await invoke("insert_clipboard_image");
+      if (res) toast(tf("Image inserted: {w} × {h} px", { w: res[0], h: res[1] }));
+    } catch (e) {
+      toast(String(e?.message || e).replace(/^Error:\s*/, ""), null, "warn");
+    }
+  }
+  function openHistoryModal() {
+    const undo = (S.runtime && S.runtime.undo_depth) || 0;
+    const redo = (S.runtime && S.runtime.redo_depth) || 0;
+    const total = undo + redo;
+    let rows = "";
+    for (let i = 0; i <= total; i++) {
+      const current = i === undo;
+      const label = i === 0 ? t("Initial state", "Initial state") : tf("Step {n}", { n: i });
+      rows += `<button type="button" class="history-item${current ? " current" : ""}" data-click="history-jump" data-target="${i}" ${current ? 'aria-current="true"' : ""}><span>${esc(label)}</span>${current ? `<span class="badge">${esc(t("Current", "Current"))}</span>` : ""}</button>`;
+    }
+    openModal(`<div class="modal" role="dialog" aria-modal="true" aria-labelledby="history-title">
+      <h2 id="history-title">${esc(t("History", "History"))}</h2>
+      <p>${esc(t("Jump to any step in the active canvas history. Undo and redo stay available afterwards.", "Jump to any step in the active canvas history. Undo and redo stay available afterwards."))}</p>
+      <div class="history-list" id="history-list">${rows}</div>
+      <div class="modal-actions"><span class="grow"></span><button type="button" class="btn primary" data-click="close-modal">${esc(t("Close", "Close"))}</button></div>
+    </div>`);
+  }
+  function whatsNewVersion() {
+    return (S.boot && S.boot.diagnostics && S.boot.diagnostics.version) || "";
+  }
+  const WHATS_NEW_KEYS = [
+    "Insert images from a file or from the clipboard; move, resize, rotate and undo them like any other object.",
+    "Jump to any point in the canvas history from Overview → History.",
+    "Burn an optional watermark with {date}, {time} and {datetime} tokens into exports, and copy screenshots to the clipboard.",
+    "Nine tool presets with Ctrl+1 … Ctrl+9 shortcuts, editable on the Drawing page.",
+    "Bring forward and send backward z-order steps, plus align and distribute actions.",
+    "Export BMP, PNG DPI metadata, file name templates, date subfolders, copy region to clipboard, settings profiles and a printable shortcut cheat sheet.",
+  ];
+  function openWhatsNew(version) {
+    const ver = version || whatsNewVersion();
+    const bullets = WHATS_NEW_KEYS.map((k) => `<li>${esc(t(k, k))}</li>`).join("");
+    openModal(`<div class="modal wide whats-new" role="dialog" aria-modal="true" aria-labelledby="whatsnew-title">
+      <h2 id="whatsnew-title">${esc(ver ? tf("What's new in {version}", { version: ver }) : t("What's new", "What's new"))}</h2>
+      <ul class="whats-new-list">${bullets}</ul>
+      <div class="modal-actions"><span class="grow"></span><button type="button" class="btn primary" data-click="close-modal">${esc(t("Close", "Close"))}</button></div>
+    </div>`);
   }
   async function exportSettingsProfile() {
     try {
@@ -4033,6 +4149,7 @@ Options: #RGB/#RRGGBB colour, w=width, fill, r=corner radius</pre>
       S.hotkeyWarning = info.hotkey_warning || null;
       loadPaletteHistory();
       applyTheme();
+      await migrateLegacyPresets();
       await setupListeners();
       installI18nObserver();
       render(false);
@@ -4043,6 +4160,20 @@ Options: #RGB/#RRGGBB colour, w=width, fill, r=corner radius</pre>
         let lastView = null;
         try { lastView = localStorage.getItem("luma.lastView"); } catch (e) { /* storage denied */ }
         if (lastView && lastView !== "home" && VIEWS[lastView]) await navigateTo(lastView);
+        // Show the release highlights once per version after an update.
+        try {
+          const ver = whatsNewVersion();
+          const seen = localStorage.getItem("luma.seenVersion") || "";
+          if (ver && !seen) {
+            // Existing installs from before the marker existed: record silently
+            // and still show the highlights once.
+            localStorage.setItem("luma.seenVersion", ver);
+            openWhatsNew(ver);
+          } else if (ver && seen !== ver) {
+            localStorage.setItem("luma.seenVersion", ver);
+            openWhatsNew(ver);
+          }
+        } catch (e) { /* storage denied */ }
       }
       // Refresh the runtime snapshot in case the overlay reported during boot.
       try {

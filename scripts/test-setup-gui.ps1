@@ -239,14 +239,14 @@ try {
         Assert-Eq $code 0 "installer exit code"
 
         $manifest = Read-JsonFile (Join-Path $installDir "install-manifest.json")
-        Assert-Eq $manifest.version "1.2.1" "installed manifest version"
+        Assert-Eq $manifest.version "1.2.2" "installed manifest version"
         foreach ($f in $manifest.files) {
             Assert-True (Test-Path -LiteralPath (Join-Path $installDir $f.path)) "installed file missing: $($f.path)"
         }
         Assert-True (Test-Path -LiteralPath (Join-Path $installDir "UPDATE.exe")) "UPDATE.exe not installed"
         Assert-True (Test-Path -LiteralPath (Join-Path $installDir "logs\install.log")) "install.log missing"
         $reg = Read-JsonFile (Join-Path $sb "registry.json")
-        Assert-Eq $reg.uninstall.display_version "1.2.1" "registry DisplayVersion"
+        Assert-Eq $reg.uninstall.display_version "1.2.2" "registry DisplayVersion"
         Assert-Eq $reg.uninstall.display_name "Luma Overlay" "registry DisplayName"
         Assert-True ($reg.run -like "*luma-overlay.exe*--autostart") "registry Run value missing autostart"
         Assert-True (Test-Path -LiteralPath (Join-Path $sb "StartMenu\Luma Overlay.lnk")) "Start Menu shortcut missing"
@@ -254,7 +254,7 @@ try {
         Assert-True (Test-Path -LiteralPath (Join-Path $sb "StartMenu\Uninstall Luma Overlay.lnk")) "Uninstall shortcut missing"
         # Checkbox was unchecked with a mouse click -> desktop shortcut must NOT exist.
         Assert-True (-not (Test-Path -LiteralPath (Join-Path $sb "Desktop\Luma Overlay.lnk"))) "desktop shortcut should not be created after unchecking the option"
-        return "installed 1.2.1, checkbox off -> desktop shortcut skipped, window stays open while busy"
+        return "installed 1.2.2, checkbox off -> desktop shortcut skipped, window stays open while busy"
     }
 
     # Seed user data before update/uninstall scenarios.
@@ -269,9 +269,9 @@ try {
     [System.IO.File]::WriteAllBytes((Join-Path $webviewDir "cache.bin"), (New-Object byte[] 2048))
 
     # -----------------------------------------------------------------------
-    # 2. UPDATE.exe GUI: preview 1.0.0 -> 1.2.1, Enter updates, backup kept
+    # 2. UPDATE.exe GUI: preview 1.0.0 -> 1.2.2, Enter updates, backup kept
     # -----------------------------------------------------------------------
-    Run-GuiTest "UPDATE.exe GUI: window appears immediately, background check updates 1.0.0 -> 1.2.1, success screen and backup" {
+    Run-GuiTest "UPDATE.exe GUI: window appears immediately, background check updates 1.0.0 -> 1.2.2, success screen and backup" {
         # Simulate an older installed version 1.0.0 (manifest + registry coherent).
         $manPath = Join-Path $installDir "install-manifest.json"
         $man = Read-JsonFile $manPath
@@ -291,8 +291,8 @@ try {
         # network) and finishes without any user interaction.
         Wait-Until {
             $m = Read-JsonFile $manPath
-            return ($m.version -eq "1.2.1")
-        } 30000 "updated manifest 1.2.1"
+            return ($m.version -eq "1.2.2")
+        } 30000 "updated manifest 1.2.2"
         Wait-Until { Test-Path -LiteralPath (Join-Path $installDir "logs\update.log") } 30000 "update.log (completion)"
         Start-Sleep -Milliseconds 800
         Assert-True (-not $p.HasExited) "updater should remain open on success screen"
@@ -302,14 +302,14 @@ try {
         Assert-Eq $code 0 "updater exit code"
 
         $manifest = Read-JsonFile $manPath
-        Assert-Eq $manifest.version "1.2.1" "manifest after GUI update"
+        Assert-Eq $manifest.version "1.2.2" "manifest after GUI update"
         $backups = Get-ChildItem -LiteralPath (Join-Path $installDir "backups") -Directory
         Assert-True ($backups.Count -ge 1) "update backup directory missing"
         $bman = Read-JsonFile (Join-Path $backups[0].FullName "install-manifest.json")
         Assert-Eq $bman.version "1.0.0" "backup should contain old 1.0.0 manifest"
         Assert-True (Test-Path -LiteralPath (Join-Path $backups[0].FullName "luma-overlay.exe")) "backup should contain old luma-overlay.exe"
         $regAfter = Read-JsonFile $regPath
-        Assert-Eq $regAfter.uninstall.display_version "1.2.1" "registry DisplayVersion after update"
+        Assert-Eq $regAfter.uninstall.display_version "1.2.2" "registry DisplayVersion after update"
         Assert-True (Test-Path -LiteralPath (Join-Path $installDir "logs\update.log")) "update.log missing"
         Assert-Eq ([System.IO.File]::ReadAllText((Join-Path $roamingDir "config\settings.json"))) $userBefore "user settings changed by update"
         return "updated via GUI; backup $($backups[0].Name); user data intact"

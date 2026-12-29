@@ -24,7 +24,7 @@
 
 Связь UI ↔ Rust:
 
-- **Команды Tauri** (`app/commands.rs`, 40 команд объявлены в `AppManifest` и `capabilities/default.json`): `bootstrap`, `get_state`, `get_diagnostics`, `update_settings`, `reset_all_settings`, `reset_hotkeys_to_defaults`, `validate_hotkey`, `hotkey_reports`, `set_hotkey_recording`, `set_active`, `toggle_active`, `overlay_action`, `set_mouse_mode`, `list_windows`, `pick_folder`, `export_preview`, `export_now`, `reveal_path`, `open_app_folder`, `begin_region_selection`, `cancel_region_selection`, `hide_main_window`, а также сессии, DSL, self-check, буфер обмена, цвета, шрифты и диагностика.
+- **Команды Tauri** (`app/commands.rs`, 48 команд объявлены в `AppManifest` и `capabilities/default.json`): `bootstrap`, `get_state`, `get_diagnostics`, `update_settings`, `reset_all_settings`, `reset_hotkeys_to_defaults`, `validate_hotkey`, `hotkey_reports`, `set_hotkey_recording`, `set_active`, `toggle_active`, `overlay_action`, `set_mouse_mode`, `list_windows`, `pick_folder`, `export_preview`, `export_now`, `reveal_path`, `open_app_folder`, `begin_region_selection`, `cancel_region_selection`, `hide_main_window`, а также сессии, DSL, self-check, буфер обмена, цвета, шрифты и диагностика.
 - **События Rust → UI**: `luma://state` (снимок `OverlayRuntimeState`), `luma://settings`, `luma://toast`, `luma://params` (изменения параметров инструмента с панели инструментов), `luma://screenshot-captured`.
 
 ## 3. Карта модулей
@@ -161,7 +161,7 @@ Veil — пиксели с альфой 1/255: визуально невидим
 ## 8. Горячие клавиши
 
 1. **`chord.rs`** — `Key` (F1–F24, буквы, цифры, навигация, NumLock-клавиши и т. д.), `Chord { ctrl, shift, alt, win, key }`, парсинг строк (`"Ctrl+Shift+Z"`), каноническое форматирование, сериализация как строки.
-2. **`actions.rs`** — `CATALOG` из 36 действий: id, группа, подпись, описание, область (`Global`/`ActiveOnly`), привязка по умолчанию, признак `holdable`. Здесь же `validate_single` (запрет Win-комбинаций, Ctrl+Alt+Del, Alt+Tab, Ctrl+Esc, Ctrl+Shift+Esc, PrintScreen; глобальные действия требуют модификатора, если основная клавиша не F1–F24/CapsLock/ScrollLock/Pause/PrintScreen) и `validate_bindings` (конфликты; пара Hold/Toggle с одинаковой клавишей разрешена намеренно).
+2. **`actions.rs`** — `CATALOG` из 59 действий: id, группа, подпись, описание, область (`Global`/`ActiveOnly`), привязка по умолчанию, признак `holdable`. Здесь же `validate_single` (запрет Win-комбинаций, Ctrl+Alt+Del, Alt+Tab, Ctrl+Esc, Ctrl+Shift+Esc, PrintScreen; глобальные действия требуют модификатора, если основная клавиша не F1–F24/CapsLock/ScrollLock/Pause/PrintScreen) и `validate_bindings` (конфликты; пара Hold/Toggle с одинаковой клавишей разрешена намеренно).
 3. **`manager.rs`** — `build_hook_config(settings, mode, overlay_active, watchdog_ms)` собирает живой набор привязок: Hold или Toggle (по режиму), активные — только когда оверлей виден, небезопасные/недоступные отбрасываются. `HotkeyManager` держит поток с `WH_KEYBOARD_LL`; в `ll_keyboard_proc` события идут в `HookRuntime::handle_key` → `HotkeyState::on_key`, который возвращает, надо ли подавить клавишу (return 1). 20-мс таймер выполняет `tick`: смена поколения конфигурации сбрасывает защёлки, текст-захват отпускает активные действия, watchdog (по умолчанию 60 мс) вызывает `reconcile` с `GetAsyncKeyState`.
 4. **`state.rs`** — `HotkeyState`: модификаторы (левые/правые варианты), автоповтор не порождает повторных нажатий, точное совпадение модификаторов, отпускание модификатора завершает hold-действия, Caps Lock в `Intercept` подавляется на down и up (состояние ОС не меняется), в `Passthrough` не подавляется (шорткат срабатывает, Caps Lock переключается). `reconcile` отпускает пропущенные key-up, отпускает hold при исчезнувшем модификаторе, обнаруживает нажатия, пропущенные хуком, и синхронизирует модификаторы.
 5. **`AppController::on_hotkey_signal`** — диспетчер: Hold/Toggle/TurnOff управляют активацией; остальные действия шлют `OverlayCommand` (Undo, Redo, SelectAll, Copy, Paste, Duplicate, Delete, ClearAll, ToggleGrid, ResetView, ToggleToolbar, SetTool, ToggleClickThrough, CycleMouseMode), быстрый экспорт запускает `spawn_quick_export`.
@@ -402,3 +402,36 @@ Veil — пиксели с альфой 1/255: визуально невидим
 - Параллельный рендер мониторов не включён (не проводилось профилирование на multi-monitor конфигурациях); история использует ленивые снимки без per-object COW.
 - Полноценный шейпинг сложных письменностей (GSUB/GPOS) не подключён; для составных сценариев используется базовая RTL-раскладка и fallback-цепочка шрифтов.
 - Ручные проверки из `HARDWARE_MATRIX.md` (физический планшет, мультимонитор, сон/пробуждение, Windows 10 VM, старое железо) остаются обязательными перед публичным релизом.
+
+
+## 18. Изменения 1.2.2
+
+### 18.1. Изображения как объекты
+
+- **Модель.** `ObjectGeometry::Image(ImageData { rect, width, height, data })`: `data` — PNG/JPEG/BMP в стандартном base64, поэтому объект самодостаточен в `.luma`-сессиях, undo-снимках, буфере обмена и экспорте. `rect` задаёт положение/размер на холсте до поворота объекта.
+- **Модуль `drawing/images.rs`.** `normalize_image_bytes` (декодирование PNG/JPEG/BMP → RGBA → компактный PNG → base64), `rgba_to_png_base64` (буфер обмена), `decode_bytes_rgba`, `validate_payload` (лимиты, base64, сигнатура PNG/JPEG/BMP), `cached_pixmap` — декодированные premultiplied pixmap в LRU-кэше по хэшу содержимого (48 МБ, 24 записи), `trim_image_cache` вызывается из `trim_path_caches`. Лимиты в `drawing/limits.rs`: сторона ≤ 4096 px, ≤ 16 Мп, ≤ 8 МБ base64 на объект, ≤ 24 МБ на холст.
+- **Рендер.** `renderer::render_image` рисует кэшированный pixmap через `draw_pixmap` с билинейной выборкой, трансформацией `ctx.transform → rotate(pivot) → translate(rect) → scale(rect / natural)` и прозрачностью объекта; учитывается в динамическом оверлее перемещения/поворота.
+- **Вставка.** `platform::windows::get_clipboard_image` читает PNG-формат, затем `CF_DIBV5`/`CF_DIB` (24/32-бит, BI_RGB и BI_BITFIELDS/ALPHABITFIELDS, bottom-up и top-down, маски каналов). Команды `insert_image_file` и `insert_clipboard_image` нормализуют данные и шлют `OverlayCommand::InsertImage`; runtime центрирует картинку по `zoom_center()` и ограничивает 70 % меньшей стороны активного вьюпорта (без апскейла). `Engine::insert_image` проверяет лимиты, пишет один шаг Undo и выделяет объект.
+- **Сессии и история.** `validate_canvas`/`sanitize_canvas` проверяют картинки и суммарный бюджет; `estimate_scene_bytes` учитывает payload. `SessionSnapshot`/копирование работают без изменений за счёт `Clone` модели.
+
+### 18.2. История с переходом к шагу
+
+- `Engine::history_jump(target)` завершает текст/жест, выполняет нужное число `undo_scene`/`redo_scene` (цель зажимается в `0..undo+redo`), очищает выделение и отдаёт один `DocumentChanged`.
+- `OverlayRuntimeState` дополнен `undo_depth`/`redo_depth`; `OverlayCommand::HistoryJump`, Tauri-команда `history_jump`. UI: модалка `Overview → History…` со списком «Initial state / Step N» и текущей позицией.
+
+### 18.3. Экспорт: водяной знак и копирование скриншотов
+
+- `ExportSettings`: `watermark_enabled`, `watermark_text` (до 120 символов, токены `{date}`/`{time}`/`{datetime}`), `screenshot_copy_to_clipboard`. `RenderPlan.watermark` заполняется в `plan_export`; `render_plan` рисует плашку в правом нижнем углу выходного растра (`draw_export_watermark`, размер шрифта масштабируется от размера экспорта, попадает в предпросмотр).
+- `OverlayEvent::ScreenshotCaptured` в фоновом потоке дополнительно кодирует PNG и кладёт снимок в буфер (CF_DIBV5 + PNG) при включённой настройке.
+
+### 18.4. Пресеты инструментов и горячие клавиши
+
+- `ToolPreset { name, tool, color, size, opacity, smoothing }` в `DrawingSettings.tool_presets` (≤ 9; по умолчанию Red pen, Highlighter, Eraser; санитизация имён/цвета/диапазонов).
+- `Engine::apply_tool_preset` применяет всё атомарно (смена инструмента через `on_tool_changed`, цвет, размер, непрозрачность, сглаживание) и отдаёт одно `ParamsChanged`. `OverlayCommand::ApplyPreset(index)` берёт пресет из `self.settings`.
+- Каталог хоткеев расширен вариантами `Preset1…Preset9` (serde-id `preset_1…preset_9`, группа `Presets`, `Ctrl+1…Ctrl+9`, ActiveOnly). UI-пресеты хранятся в настройках; `migrateLegacyPresets()` один раз переносит старые записи из localStorage.
+
+### 18.5. Порядок, UI и проверки
+
+- `SelectionAction::BringForward/SendBackward` — пошаговое перемещение по z-порядку (bubble-проход, сохраняющий относительный порядок мультивыделения).
+- UI: кнопки «Image from file…» / «Paste image» / «History…» / «Bring forward» / «Send backward» в Overview, поля водяного знака и «Screenshot to clipboard» в Export, окно «Что нового в {version}» после обновления (повторно — `Advanced → What's new`), 92 команды палитры, 968 ключей × 13 языков.
+- Тесты: `drawing::images` (roundtrip, лимиты, нормализация JPEG, кэш), `export` (водяной знак, BMP, pHYs, шаблоны, даты), `session` (валидация/санитизация картинок), `flows` (вставка/рендер/Undo картинок, history_jump, пресеты, Bring forward/Send backward), `settings` (пресеты, водяной знак). Итого 509 проходящих Rust-тестов + 52 Node UI-теста.

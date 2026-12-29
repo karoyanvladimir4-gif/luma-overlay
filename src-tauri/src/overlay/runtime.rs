@@ -179,6 +179,10 @@ pub struct OverlayRuntimeState {
     pub grid_enabled: bool,
     pub can_undo: bool,
     pub can_redo: bool,
+    /// Number of undo steps available (history position, 0 = oldest state).
+    pub undo_depth: usize,
+    /// Number of redo steps available beyond the current position.
+    pub redo_depth: usize,
     pub selection_count: usize,
     pub object_count: usize,
     pub panel_object_count: usize,
@@ -263,6 +267,16 @@ pub enum OverlayCommand {
     CycleColor(i32),
     /// Insert a shape from the shape gallery at the centre of the active surface.
     InsertShape(ShapeKind),
+    /// Insert a base64 image payload on the active canvas (centred, fitted).
+    InsertImage {
+        data: String,
+        width: u32,
+        height: u32,
+    },
+    /// Move the active canvas history to a specific undo depth.
+    HistoryJump(usize),
+    /// Apply saved tool preset `index` (0-based) from the drawing settings.
+    ApplyPreset(usize),
     /// Run a quick action on the selection (or all objects).
     SelectionAction(SelectionAction),
     ToggleToolbar,
@@ -1326,6 +1340,21 @@ impl OverlayRuntime {
     }
 
     /// Centre of the active drawing surface, used by keyboard zoom commands.
+    /// Largest canvas-space extent (pixels) an inserted image may occupy so it
+    /// opens comfortably inside the active viewport instead of overflowing it.
+    fn insert_image_extent(&self) -> f32 {
+        let (w, h) = if self.panel_visible && self.engine.active == CanvasKind::Panel {
+            (self.panel_rect.w, self.panel_rect.h)
+        } else if let Some(s) = self.scene_surfaces.iter().find(|s| s.visible) {
+            let (sw, sh) = s.surf.size();
+            (sw as f32, sh as f32)
+        } else {
+            (self.vscreen.w, self.vscreen.h)
+        };
+        let zoom = self.engine.active_canvas().view.zoom.max(0.01);
+        ((w.min(h) / zoom) * 0.7).clamp(96.0, 4000.0)
+    }
+
     fn zoom_center(&self) -> Point {
         if self.panel_visible && self.engine.active == CanvasKind::Panel {
             Point::new(
@@ -1715,6 +1744,20 @@ impl OverlayRuntime {
                 let ev = self.engine.set_fill_enabled(enabled);
                 self.handle_engine_events(ev, now);
             }
+            OverlayCommand::ApplyPreset(index) => {
+                if let Some(p) = self.settings.drawing.tool_presets.get(index).cloned() {
+                    if let Some(rgb) = parse_hex_color(&p.color) {
+                        let ev = self.engine.apply_tool_preset(
+                            p.tool,
+                            rgb,
+                            p.size,
+                            p.opacity,
+                            p.smoothing,
+                        );
+                        self.handle_engine_events(ev, now);
+                    }
+                }
+            }
             OverlayCommand::Undo => {
                 if !self.region_selecting() {
                     let ev = self.engine.undo();
@@ -1815,6 +1858,24 @@ impl OverlayRuntime {
                 let center = self.engine.screen_to_canvas(self.zoom_center());
                 let ev = self.engine.insert_shape(kind, center, 160.0);
                 self.handle_engine_events(ev, now);
+            }
+            OverlayCommand::InsertImage {
+                data,
+                width,
+                height,
+            } => {
+                let center = self.engine.screen_to_canvas(self.zoom_center());
+                let extent = self.insert_image_extent();
+                let ev = self
+                    .engine
+                    .insert_image(data, width, height, center, extent);
+                self.handle_engine_events(ev, now);
+            }
+            OverlayCommand::HistoryJump(target) => {
+                if !self.region_selecting() {
+                    let ev = self.engine.history_jump(target);
+                    self.handle_engine_events(ev, now);
+                }
             }
             OverlayCommand::SelectionAction(action) => {
                 let ev = self.engine.apply_selection_action(action);
@@ -2610,6 +2671,8 @@ impl OverlayRuntime {
             grid_enabled: params.grid_enabled,
             can_undo: c.history.can_undo(),
             can_redo: c.history.can_redo(),
+            undo_depth: c.history.undo_depth(),
+            redo_depth: c.history.redo_depth(),
             selection_count: c.selected.len(),
             object_count: c.objects.len(),
             panel_object_count: self.engine.panel.objects.len(),
@@ -6252,6 +6315,8 @@ mod tests {
                 grid_enabled: false,
                 can_undo: false,
                 can_redo: false,
+                undo_depth: 0,
+                redo_depth: 0,
                 selection_count: 0,
                 object_count: 0,
                 panel_object_count: 0,

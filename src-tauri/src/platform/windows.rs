@@ -270,6 +270,210 @@ pub fn get_clipboard_text() -> Option<String> {
     result
 }
 
+/// Straight RGBA bitmap read from the Windows clipboard.
+pub struct ClipboardImage {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+/// Read an image from the clipboard: prefers the registered `PNG` format (used
+/// by browsers and Luma itself), then falls back to `CF_DIBV5` / `CF_DIB`
+/// (24- and 32-bit uncompressed and bitfield bitmaps).
+pub fn get_clipboard_image() -> Option<ClipboardImage> {
+    use windows::core::w;
+    use windows::Win32::Foundation::HGLOBAL;
+    use windows::Win32::System::DataExchange::{
+        CloseClipboard, GetClipboardData, RegisterClipboardFormatW,
+    };
+    use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+    use windows::Win32::System::Ole::{CF_DIB, CF_DIBV5};
+    open_clipboard_with_retry().ok()?;
+    let result = (|| -> Option<ClipboardImage> {
+        let read_block = |fmt: u32| -> Option<Vec<u8>> {
+            let handle = unsafe { GetClipboardData(fmt) }.ok()?;
+            if handle.0.is_null() {
+                return None;
+            }
+            let hglobal = HGLOBAL(handle.0);
+            let size = unsafe { GlobalSize(hglobal) };
+            if size == 0 || size > 96 * 1024 * 1024 {
+                return None;
+            }
+            let ptr = unsafe { GlobalLock(hglobal) };
+            if ptr.is_null() {
+                return None;
+            }
+            let bytes = unsafe { std::slice::from_raw_parts(ptr as *const u8, size) }.to_vec();
+            let _ = unsafe { GlobalUnlock(hglobal) };
+            Some(bytes)
+        };
+        // 1. PNG payload (exact bytes, alpha preserved).
+        let png_fmt = unsafe { RegisterClipboardFormatW(w!("PNG")) };
+        if png_fmt != 0 {
+            if let Some(bytes) = read_block(png_fmt) {
+                if let Ok((width, height, rgba)) = crate::drawing::images::decode_bytes_rgba(&bytes)
+                {
+                    return Some(ClipboardImage {
+                        width,
+                        height,
+                        rgba,
+                    });
+                }
+            }
+        }
+        // 2. DIBV5, then DIB.
+        for fmt in [CF_DIBV5.0 as u32, CF_DIB.0 as u32] {
+            if let Some(bytes) = read_block(fmt) {
+                if let Some(img) = parse_dib_to_rgba(&bytes) {
+                    return Some(img);
+                }
+            }
+        }
+        None
+    })();
+    let _ = unsafe { CloseClipboard() };
+    result
+}
+
+/// Parse a packed DIB (`BITMAPINFOHEADER`-family) into straight RGBA.
+fn parse_dib_to_rgba(bytes: &[u8]) -> Option<ClipboardImage> {
+    if bytes.len() < 40 {
+        return None;
+    }
+    let rd_u32 =
+        |o: usize| u32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]);
+    let rd_i32 =
+        |o: usize| i32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]);
+    let header_size = rd_u32(0) as usize;
+    if header_size < 40 || header_size > bytes.len() {
+        return None;
+    }
+    let w = rd_i32(4);
+    let h = rd_i32(8);
+    let planes = u16::from_le_bytes([bytes[12], bytes[13]]);
+    let bpp = u16::from_le_bytes([bytes[14], bytes[15]]);
+    let compression = rd_u32(16);
+    if planes != 1 || w <= 0 || h == 0 || w > 16_384 || h.unsigned_abs() > 16_384 {
+        return None;
+    }
+    let width = w as u32;
+    let height = h.unsigned_abs();
+    let top_down = h < 0;
+    // Channel masks for BI_BITFIELDS (3) / BI_ALPHABITFIELDS (6), else defaults.
+    let (mut rm, mut gm, mut bm, mut am) = (0u32, 0u32, 0u32, 0u32);
+    let mut pixel_offset = header_size;
+    match (bpp, compression) {
+        (24, 0) => {}
+        (32, 0) => {
+            // BI_RGB 32-bit: bytes are B,G,R,X. Many apps treat the 4th byte as
+            // alpha only if any pixel actually sets it.
+            bm = 0x0000_00FF;
+            gm = 0x0000_FF00;
+            rm = 0x00FF_0000;
+        }
+        (32, 3) | (32, 6) => {
+            if header_size >= 56 {
+                rm = rd_u32(40);
+                gm = rd_u32(44);
+                bm = rd_u32(48);
+                am = rd_u32(52);
+                if compression == 6 && am == 0 {
+                    am = rd_u32(52);
+                }
+            } else {
+                // Masks follow a 40-byte BITMAPINFOHEADER.
+                let mask_bytes = if compression == 6 { 16 } else { 12 };
+                if bytes.len() < header_size + mask_bytes {
+                    return None;
+                }
+                rm = rd_u32(header_size);
+                gm = rd_u32(header_size + 4);
+                bm = rd_u32(header_size + 8);
+                am = if compression == 6 {
+                    rd_u32(header_size + 12)
+                } else {
+                    0
+                };
+                pixel_offset = header_size + mask_bytes;
+            }
+        }
+        _ => return None,
+    }
+    let bytes_per_px = (bpp / 8) as usize;
+    let stride = (width as usize * bytes_per_px + 3) & !3;
+    if pixel_offset + stride * height as usize > bytes.len() {
+        return None;
+    }
+    let extract = |px: u32, mask: u32| -> u8 {
+        if mask == 0 {
+            return 0;
+        }
+        let shift = mask.trailing_zeros();
+        let bits = (mask >> shift).count_ones();
+        let raw = (px & mask) >> shift;
+        let max = if bits >= 32 {
+            u32::MAX
+        } else {
+            (1u32 << bits) - 1
+        };
+        ((raw as u64 * 255 + (max as u64) / 2) / max as u64) as u8
+    };
+    // For BI_RGB 32-bit decide once whether the X byte carries alpha.
+    let mut rgb32_alpha = false;
+    if bpp == 32 && compression == 0 && am == 0 {
+        'scan: for y in 0..height as usize {
+            let row = &bytes[pixel_offset + y * stride..pixel_offset + (y + 1) * stride];
+            for x in 0..width as usize {
+                if row[x * 4 + 3] != 0 {
+                    rgb32_alpha = true;
+                    break 'scan;
+                }
+            }
+        }
+    }
+    let mut rgba = vec![0u8; width as usize * height as usize * 4];
+    for y in 0..height as usize {
+        let src_row = if top_down { y } else { height as usize - 1 - y };
+        let row = &bytes[pixel_offset + src_row * stride..pixel_offset + (src_row + 1) * stride];
+        let dst = &mut rgba[y * width as usize * 4..(y + 1) * width as usize * 4];
+        for x in 0..width as usize {
+            let d = x * 4;
+            match bpp {
+                24 => {
+                    dst[d] = row[x * 3 + 2];
+                    dst[d + 1] = row[x * 3 + 1];
+                    dst[d + 2] = row[x * 3];
+                    dst[d + 3] = 255;
+                }
+                _ => {
+                    let px = u32::from_le_bytes([
+                        row[x * 4],
+                        row[x * 4 + 1],
+                        row[x * 4 + 2],
+                        row[x * 4 + 3],
+                    ]);
+                    dst[d] = extract(px, rm);
+                    dst[d + 1] = extract(px, gm);
+                    dst[d + 2] = extract(px, bm);
+                    dst[d + 3] = if am != 0 {
+                        extract(px, am)
+                    } else if rgb32_alpha {
+                        row[x * 4 + 3]
+                    } else {
+                        255
+                    };
+                }
+            }
+        }
+    }
+    Some(ClipboardImage {
+        width,
+        height,
+        rgba,
+    })
+}
+
 /// Put an RGBA image on the clipboard as `CF_DIBV5` (32-bit BGRA with alpha,
 /// bottom-up) and, additionally, as a registered `PNG` format so applications
 /// that prefer PNG (browsers, chat apps) receive the exact encoded bytes.

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-history-jump"
+description = "Enables the history_jump command without any pre-configured scope."
+commands.allow = ["history_jump"]
+
+[[permission]]
+identifier = "deny-history-jump"
+description = "Denies the history_jump command without any pre-configured scope."
+commands.deny = ["history_jump"]

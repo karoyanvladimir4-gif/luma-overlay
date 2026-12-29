@@ -21,6 +21,14 @@ pub const MAX_FONT_FAMILY_LEN: usize = 128;
 pub const MAX_FREEFORM_POINTS: usize = 200;
 /// Maximum UTF-8 byte size of one DSL (shapes-from-text) input payload.
 pub const MAX_DSL_INPUT_BYTES: usize = 64 * 1024;
+/// Largest side (pixels) of an inserted raster image.
+pub const MAX_IMAGE_DIMENSION: u32 = 4096;
+/// Maximum decoded pixel count of one inserted image (4096 × 4096).
+pub const MAX_IMAGE_PIXELS: u64 = 16_777_216;
+/// Maximum base64 payload length of one inserted image (~6 MiB of binary).
+pub const MAX_IMAGE_BASE64_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum total image payload bytes across one canvas.
+pub const MAX_CANVAS_IMAGE_BYTES: usize = 24 * 1024 * 1024;
 /// Largest object ID accepted in a session (2^53 − 1, the JS-safe integer
 /// range: IDs travel through JSON and the WebView).
 pub const MAX_OBJECT_ID: u64 = (1u64 << 53) - 1;

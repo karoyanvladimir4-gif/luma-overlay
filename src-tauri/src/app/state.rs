@@ -1220,6 +1220,20 @@ impl AppController {
         self.send_overlay(OverlayCommand::InsertShape(kind));
     }
 
+    /// Insert a normalized base64 image payload into the active canvas.
+    pub fn insert_image_payload(&self, data: String, width: u32, height: u32) {
+        self.send_overlay(OverlayCommand::InsertImage {
+            data,
+            width,
+            height,
+        });
+    }
+
+    /// Jump the active canvas history to a specific undo depth.
+    pub fn history_jump(&self, target: usize) {
+        self.send_overlay(OverlayCommand::HistoryJump(target));
+    }
+
     /// Run a selection quick action (UI command).
     pub fn selection_action(&self, action: crate::drawing::engine::SelectionAction) {
         self.send_overlay(OverlayCommand::SelectionAction(action));
@@ -1444,6 +1458,15 @@ impl AppController {
                     HotkeyAction::ToolScreenshot => {
                         self.send_overlay(OverlayCommand::SetTool(ToolKind::Screenshot))
                     }
+                    HotkeyAction::Preset1 => self.send_overlay(OverlayCommand::ApplyPreset(0)),
+                    HotkeyAction::Preset2 => self.send_overlay(OverlayCommand::ApplyPreset(1)),
+                    HotkeyAction::Preset3 => self.send_overlay(OverlayCommand::ApplyPreset(2)),
+                    HotkeyAction::Preset4 => self.send_overlay(OverlayCommand::ApplyPreset(3)),
+                    HotkeyAction::Preset5 => self.send_overlay(OverlayCommand::ApplyPreset(4)),
+                    HotkeyAction::Preset6 => self.send_overlay(OverlayCommand::ApplyPreset(5)),
+                    HotkeyAction::Preset7 => self.send_overlay(OverlayCommand::ApplyPreset(6)),
+                    HotkeyAction::Preset8 => self.send_overlay(OverlayCommand::ApplyPreset(7)),
+                    HotkeyAction::Preset9 => self.send_overlay(OverlayCommand::ApplyPreset(8)),
                     HotkeyAction::HoldActivate
                     | HotkeyAction::ToggleActivate
                     | HotkeyAction::ToggleOff => {}
@@ -1600,6 +1623,25 @@ impl AppController {
                 let _ = std::thread::Builder::new()
                     .name("luma-screenshot-save".into())
                     .spawn(move || {
+                        if settings.export.screenshot_copy_to_clipboard {
+                            match export::encode_screenshot_png(&res.capture) {
+                                Ok(png) => {
+                                    #[cfg(windows)]
+                                    if let Err(e) = crate::platform::windows::set_clipboard_image(
+                                        res.capture.width,
+                                        res.capture.height,
+                                        &res.capture.rgba,
+                                        &png,
+                                    ) {
+                                        warn!(error = %e, "Screenshot clipboard copy failed");
+                                    }
+                                    let _ = png;
+                                }
+                                Err(e) => {
+                                    warn!(error = %e, "Screenshot clipboard encoding failed");
+                                }
+                            }
+                        }
                         match export::save_screenshot_png(&res.capture, &settings.export) {
                             Ok(path) => {
                                 if let Some(c) = weak.upgrade() {
@@ -2424,6 +2466,8 @@ pub fn placeholder_state(settings: &AppSettings) -> OverlayRuntimeState {
         grid_enabled: params.grid_enabled,
         can_undo: false,
         can_redo: false,
+        undo_depth: 0,
+        redo_depth: 0,
         selection_count: 0,
         object_count: 0,
         panel_object_count: 0,

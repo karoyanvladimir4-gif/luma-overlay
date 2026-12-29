@@ -42,6 +42,8 @@ pub fn estimate_scene_bytes(objects: &[Object]) -> usize {
             }) => points.capacity() * std::mem::size_of::<super::geometry::Point>(),
             // Marker labels are small heap strings.
             ObjectGeometry::Marker(m) => m.label.capacity() + 32,
+            // Embedded image payloads dominate history memory when present.
+            ObjectGeometry::Image(i) => i.data.capacity() + 96,
             _ => 0,
         })
         .sum();

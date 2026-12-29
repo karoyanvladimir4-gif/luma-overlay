@@ -8,6 +8,7 @@ pub mod engine;
 pub mod geometry;
 pub mod history;
 pub mod icons;
+pub mod images;
 pub mod limits;
 pub mod objects;
 pub mod recognize;

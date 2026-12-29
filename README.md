@@ -12,7 +12,7 @@ A native Windows drawing overlay written in Rust. Press a hotkey, annotate any a
 ![Rust 1.100.1](https://img.shields.io/badge/Rust-1.100.1%20pinned-f74c00?style=flat-square&logo=rust&logoColor=white)
 ![UI: Tauri 2 / WebView2](https://img.shields.io/badge/UI-Tauri%202%20%2F%20WebView2-24C8DB?style=flat-square)
 ![License: MIT](https://img.shields.io/badge/license-MIT-2ea44f?style=flat-square)
-![Tests: 498 passing](https://img.shields.io/badge/tests-498%20passing-2ea44f?style=flat-square)
+![Tests: 509 passing](https://img.shields.io/badge/tests-509%20passing-2ea44f?style=flat-square)
 
 <img src="docs/screenshots/overview-light.png" alt="Luma Overlay settings window — Draft Light theme" width="920">
 
@@ -30,6 +30,17 @@ It was born from a very practical annoyance: trying to explain something on scre
 - **You care where your data lives** — drawings stay on your machine. Luma makes no network requests and collects no telemetry.
 
 The overlay itself is pure native Win32 and Rust. The settings window is a lightweight Tauri 2 / WebView2 shell that only renders state and sends commands.
+
+## What's new in 1.2.2
+
+- **Images as objects** — insert PNG/JPEG/BMP files or paste a bitmap straight from the clipboard (Overview or Command Palette). Images move, resize with handles, rotate, reorder, copy/paste and undo like any other object; payloads are embedded in `.luma` sessions (capped at 4096 px / 16 MP / 24 MB per canvas) and decoded through a bounded cache.
+- **History jump** — `Overview → History…` lists every step of the active canvas (undo + redo) and jumps to any state in one call.
+- **Export v2** — lossless BMP, PNG print resolution (`pHYs`: Off/72/96/150/300/600 DPI), file name templates (`{date}`, `{time}`, `{datetime}`, `{format}`, `{width}`, `{height}`, `{scale}`), `YEAR/YEAR-MM-DD` date subfolders, a bottom-right watermark with `{date}`/`{time}`/`{datetime}` tokens, and clipboard copies of screenshots.
+- **Tool presets 1–9** — stored in settings, applied with one click or the global `Ctrl+1 … Ctrl+9` shortcuts while the overlay is visible; presets saved by older builds are migrated automatically.
+- **Layering & alignment** — step-by-step Bring forward / Send backward on top of the 6 align modes and horizontal/vertical distribute.
+- **Settings profiles, page reset and a printable shortcut cheat sheet**; a “What’s new” dialog appears once after an update (`Advanced → What's new` reopens it).
+- **Faster export** — compile-time LUT for premultiplied → straight RGBA (12.1 ms → 2.2 ms at 1080p) and a faster BGRA conversion for screenshots, covered by the new `export.unpremultiply 1080p` benchmark.
+- **Localization** — 13 languages with 968 keys each and 92 Command Palette commands.
 
 ## A closer look
 
@@ -76,8 +87,8 @@ The interface is built around a **Draft Light** idea: mineral paper, porcelain c
 
 - Light, dark, system and fully custom themes with WCAG-checked accent contrast.
 - 11 pages: Overview, General, Language, Overlay, Drawing, Mouse & Touchpad, Hotkeys, Appearance, Performance, Export and Advanced.
-- **13 languages** — English, Հայերեն, Русский, Deutsch, Français, Español, Italiano, Português, Polski, Türkçe, 简体中文, 日本語, 한국어 — with 933 keys per locale and instant switching.
-- **Command Palette** (`Ctrl+K`): 86 commands with fuzzy search and history.
+- **13 languages** — English, Հայերեն, Русский, Deutsch, Français, Español, Italiano, Português, Polski, Türkçe, 简体中文, 日本語, 한국어 — with 968 keys per locale and instant switching.
+- **Command Palette** (`Ctrl+K`): 92 commands with fuzzy search and history.
 - **Printable shortcut cheat sheet** — every assigned shortcut grouped by action, with a print layout.
 - Four-step first-run wizard (language, activation key, autostart, cheat sheet), live diagnostics, 7-point self-check and tray controls.
 
@@ -95,7 +106,7 @@ The interface is built around a **Draft Light** idea: mineral paper, porcelain c
 
 ### Prebuilt binaries
 
-Signed installers and portable builds (`Luma-Overlay-1.2.1-Setup-x64.exe`, `Luma-Overlay-1.2.1.exe`, `INSTALL.exe`, `UPDATE.exe`, `UNINSTALL.exe`, offline `.lpk` and `latest.json`) are produced by the release workflow with Authenticode and Ed25519 signing. Check the [Releases page](https://github.com/karoyanvladimir4-gif/luma-overlay/releases); if there is no binary release yet, build from source below.
+Signed installers and portable builds (`Luma-Overlay-1.2.2-Setup-x64.exe`, `Luma-Overlay-1.2.2.exe`, `INSTALL.exe`, `UPDATE.exe`, `UNINSTALL.exe`, offline `.lpk` and `latest.json`) are produced by the release workflow with Authenticode and Ed25519 signing. Check the [Releases page](https://github.com/karoyanvladimir4-gif/luma-overlay/releases); if there is no binary release yet, build from source below.
 
 The release pipeline is intentionally **fail-closed**: it needs repository secrets `WINDOWS_CERTIFICATE_BASE64`, `WINDOWS_CERTIFICATE_PASSWORD`, `LUMA_UPDATE_PUBLIC_KEY_HEX` and `LUMA_UPDATE_SIGNING_KEY`. Unsigned builds are never published from it.
 
@@ -110,7 +121,7 @@ cd luma-overlay
 # Portable app and NSIS installer (pinned CLI)
 npx --yes @tauri-apps/cli@2.13.1 build --ci
 # -> target\release\luma-overlay.exe
-# -> target\release\bundle\nsis\Luma Overlay_1.2.1_x64-setup.exe
+# -> target\release\bundle\nsis\Luma Overlay_1.2.2_x64-setup.exe
 
 # Native setup / update / uninstall tools in dist\ (static CRT)
 powershell -ExecutionPolicy Bypass -File scripts\build-distribution.ps1 -SkipAppBuild
@@ -193,7 +204,7 @@ Settings changes are written atomically (`write_atomic`: unique temp file, `sync
 
 Luma is a small product with a deliberately serious engineering backbone:
 
-- **498 Rust tests passing** (417 unit + 6 backdrop + 4 contracts + 52 flows + 1 golden + 7 property + 1 short soak + 10 tablet; one long soak is `ignored` by default), plus **24 + 24 setup-tools tests**, **52 Node UI tests**, and an i18n audit over 933 keys × 13 locales.
+- **509 Rust tests passing** (424 unit + 6 backdrop + 4 contracts + 56 flows + 1 golden + 7 property + 1 short soak + 10 tablet; one long soak is `ignored` by default), plus **24 + 24 setup-tools tests**, **52 Node UI tests**, and an i18n audit over 968 keys × 13 locales.
 - **Golden-image, property/fuzz, soak and fault tests**, plus a real-WebView2 E2E smoke and a GDI/USER handle leak check.
 - **Performance gate:** `benchmarks/baseline.json` + `scripts/bench-check.cjs` fail CI on a median regression above 20 %. On the reference machine a dirty swizzle is ≈ 16.7 µs vs 810.9 µs full-frame, and a cached frame with 240 objects is ≈ 112.8 µs vs 11.45 ms for a full scene render.
 - **CI** runs formatting, `clippy -D warnings`, Rust tests, benchmark gate, soak, JS tests, i18n audit, `cargo-deny`, `cargo-audit`, Tauri build, setup-tools E2E/GUI tests, portable `--selfcheck`, SBOM and artifact checks.

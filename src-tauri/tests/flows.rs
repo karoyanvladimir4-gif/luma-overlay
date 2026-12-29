@@ -3458,3 +3458,173 @@ fn selection_align_and_distribute_reposition_objects_with_undo() {
         .apply_selection_action(SelectionAction::DistributeHorizontal)
         .is_empty());
 }
+
+#[test]
+fn selection_bring_forward_and_send_backward_step_by_step() {
+    let mut e = make_engine(ToolKind::Pen);
+    e.insert_shape(ShapeKind::Rectangle, Point::new(100.0, 100.0), 40.0);
+    e.insert_shape(ShapeKind::Rectangle, Point::new(200.0, 100.0), 40.0);
+    e.insert_shape(ShapeKind::Rectangle, Point::new(300.0, 100.0), 40.0);
+    let ids: Vec<u64> = e.desktop.objects.iter().map(|o| o.id).collect();
+    let (a, b, c) = (ids[0], ids[1], ids[2]);
+
+    e.desktop.selected = vec![a];
+    let ev = e.apply_selection_action(SelectionAction::BringForward);
+    assert!(has_event(&ev, |x| matches!(
+        x,
+        EngineEvent::DocumentChanged { .. }
+    )));
+    let order: Vec<u64> = e.desktop.objects.iter().map(|o| o.id).collect();
+    assert_eq!(order, vec![b, a, c]);
+    e.apply_selection_action(SelectionAction::BringForward);
+    let order: Vec<u64> = e.desktop.objects.iter().map(|o| o.id).collect();
+    assert_eq!(order, vec![b, c, a]);
+    // Already at the front: no-op, no extra undo step.
+    let depth = e.desktop.history.undo_depth();
+    assert!(e
+        .apply_selection_action(SelectionAction::BringForward)
+        .is_empty());
+    assert_eq!(e.desktop.history.undo_depth(), depth);
+
+    e.apply_selection_action(SelectionAction::SendBackward);
+    let order: Vec<u64> = e.desktop.objects.iter().map(|o| o.id).collect();
+    assert_eq!(order, vec![b, a, c]);
+    e.apply_selection_action(SelectionAction::SendBackward);
+    let order: Vec<u64> = e.desktop.objects.iter().map(|o| o.id).collect();
+    assert_eq!(order, vec![a, b, c]);
+    assert!(e
+        .apply_selection_action(SelectionAction::SendBackward)
+        .is_empty());
+
+    // Multi-selection keeps relative order while bubbling one step forward.
+    e.desktop.selected = vec![a, b];
+    e.apply_selection_action(SelectionAction::BringForward);
+    let order: Vec<u64> = e.desktop.objects.iter().map(|o| o.id).collect();
+    assert_eq!(order, vec![c, a, b]);
+}
+
+#[test]
+fn insert_image_is_selectable_undoable_and_renders_pixels() {
+    use luma_overlay_lib::drawing::images::rgba_to_png_base64;
+    use luma_overlay_lib::drawing::limits::MAX_CANVAS_IMAGE_BYTES;
+    use luma_overlay_lib::drawing::renderer::{render_scene, RenderCtx};
+    use tiny_skia::{Pixmap, Transform};
+
+    let mut e = make_engine(ToolKind::Pen);
+    let red = rgba_to_png_base64(2, 2, &[255, 0, 0, 255].repeat(4)).unwrap();
+    let ev = e.insert_image(red.clone(), 2, 2, Point::new(100.0, 100.0), 400.0);
+    assert!(has_event(&ev, |x| matches!(
+        x,
+        EngineEvent::DocumentChanged { .. }
+    )));
+    assert_eq!(e.desktop.objects.len(), 1);
+    assert_eq!(e.desktop.selected, vec![e.desktop.objects[0].id]);
+    match &e.desktop.objects[0].geometry {
+        ObjectGeometry::Image(img) => {
+            assert_eq!((img.width, img.height), (2, 2));
+            // Tiny images are shown at a minimum display size of 8 px.
+            assert!((img.rect.x - 96.0).abs() < 1e-3 && (img.rect.w - 8.0).abs() < 1e-3);
+        }
+        other => panic!("expected image, got {other:?}"),
+    }
+
+    // Large images are scaled down to fit the extent without upscaling.
+    let big = rgba_to_png_base64(1, 1, &[0, 0, 255, 255]).unwrap();
+    e.insert_image(big.clone(), 200, 100, Point::new(500.0, 500.0), 50.0);
+    match &e.desktop.objects[1].geometry {
+        ObjectGeometry::Image(img) => {
+            assert!((img.rect.w - 50.0).abs() < 1e-3, "w={}", img.rect.w);
+            assert!((img.rect.h - 25.0).abs() < 1e-3, "h={}", img.rect.h);
+        }
+        other => panic!("expected image, got {other:?}"),
+    }
+
+    // Garbage payloads are rejected with a toast and no object is added.
+    let before = e.desktop.objects.len();
+    let ev = e.insert_image("not-base64!!".into(), 10, 10, Point::new(0.0, 0.0), 100.0);
+    assert!(has_event(&ev, |x| matches!(x, EngineEvent::Toast(_))));
+    assert_eq!(e.desktop.objects.len(), before);
+
+    // Undo removes the last inserted image, redo brings it back.
+    e.undo();
+    assert_eq!(e.desktop.objects.len(), before - 1);
+    e.redo();
+    assert_eq!(e.desktop.objects.len(), before);
+
+    // Rendering samples the decoded pixels at the mapped canvas position.
+    let mut pm = Pixmap::new(200, 200).unwrap();
+    let font_store = fonts();
+    let ctx = RenderCtx {
+        fonts: &font_store,
+        transform: Transform::identity(),
+        scale: 1.0,
+        visible_canvas: Rect::from_xywh(0.0, 0.0, 200.0, 200.0),
+    };
+    render_scene(&mut pm, &e.desktop.objects[..1], &ctx);
+    let px = &pm.data()[((100 * 200) + 100) * 4..((100 * 200) + 100) * 4 + 4];
+    assert!(px[0] > 200 && px[1] < 40 && px[3] > 200, "pixel {px:?}");
+
+    // Canvas image budget rejects further payloads cleanly.
+    let huge = "A".repeat(MAX_CANVAS_IMAGE_BYTES);
+    let ev = e.insert_image(huge, 10, 10, Point::new(0.0, 0.0), 100.0);
+    assert!(has_event(&ev, |x| matches!(x, EngineEvent::Toast(_))));
+}
+
+#[test]
+fn history_jump_navigates_to_any_step_and_clamps() {
+    let mut e = make_engine(ToolKind::Pen);
+    e.insert_shape(ShapeKind::Rectangle, Point::new(100.0, 100.0), 40.0);
+    e.insert_shape(ShapeKind::Rectangle, Point::new(200.0, 100.0), 40.0);
+    e.insert_shape(ShapeKind::Rectangle, Point::new(300.0, 100.0), 40.0);
+    assert_eq!(e.desktop.history.undo_depth(), 3);
+
+    let ev = e.history_jump(1);
+    assert!(has_event(&ev, |x| matches!(
+        x,
+        EngineEvent::DocumentChanged { .. }
+    )));
+    assert_eq!(e.desktop.objects.len(), 1);
+    assert_eq!(e.desktop.history.undo_depth(), 1);
+    assert_eq!(e.desktop.history.redo_depth(), 2);
+    // Jumping to the current position is a no-op with no event.
+    assert!(e.history_jump(1).is_empty());
+
+    e.history_jump(3);
+    assert_eq!(e.desktop.objects.len(), 3);
+    assert_eq!(e.desktop.history.redo_depth(), 0);
+
+    e.history_jump(0);
+    assert!(e.desktop.objects.is_empty());
+    assert_eq!(e.desktop.history.undo_depth(), 0);
+    assert_eq!(e.desktop.history.redo_depth(), 3);
+
+    // Out-of-range targets are clamped to the available history.
+    e.history_jump(99);
+    assert_eq!(e.desktop.objects.len(), 3);
+    assert_eq!(e.desktop.history.undo_depth(), 3);
+    e.history_jump(0);
+    e.undo();
+    assert!(e.desktop.objects.is_empty());
+}
+
+#[test]
+fn tool_preset_applies_tool_colour_size_opacity_and_smoothing_at_once() {
+    let mut e = make_engine(ToolKind::Pen);
+    let ev = e.apply_tool_preset(ToolKind::Highlighter, [10, 200, 30], 18.0, 0.45, 0.30);
+    let params_events = ev
+        .iter()
+        .filter(|x| matches!(x, EngineEvent::ParamsChanged(_)))
+        .count();
+    assert_eq!(params_events, 1, "one atomic ParamsChanged event");
+    assert_eq!(e.params.tool, ToolKind::Highlighter);
+    assert_eq!(e.params.color, [10, 200, 30]);
+    assert!((e.params.size - 18.0).abs() < 1e-4);
+    assert!((e.params.opacity - 0.45).abs() < 1e-4);
+    assert!((e.params.smoothing - 0.30).abs() < 1e-4);
+    assert!(e.params.recent_colors.iter().any(|c| c == "#0AC81E"));
+    // Out-of-range values are clamped like the individual setters.
+    e.apply_tool_preset(ToolKind::Pen, [1, 2, 3], 9999.0, -1.0, 5.0);
+    assert!((e.params.size - 240.0).abs() < 1e-4);
+    assert!((e.params.opacity - 0.05).abs() < 1e-4);
+    assert!((e.params.smoothing - 1.0).abs() < 1e-4);
+}

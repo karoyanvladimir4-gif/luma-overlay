@@ -35,7 +35,7 @@
 param(
     [switch]$SkipAppBuild,
     [switch]$DynamicCrt,
-    [string]$Version = "1.2.1",
+    [string]$Version = "1.2.2",
     [switch]$Release,
     [string]$SignThumbprint = "",
     [switch]$RequireSigning,
