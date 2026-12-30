@@ -1514,6 +1514,12 @@ impl Engine {
         // shapes, so picking another tool never discards it.
         events.extend(self.finish_gesture_gracefully(&NoScreen));
         events.extend(self.finish_text_edit(true));
+        // Switching away from the laser pointer ends its translucent trail
+        // immediately instead of leaving a fading ghost over the next tool.
+        if new_tool != ToolKind::Laser && !self.laser.is_empty() {
+            self.laser.clear();
+            self.dirty = true;
+        }
         if (new_tool == ToolKind::ColorPicker || new_tool == ToolKind::Screenshot)
             && !matches!(old, ToolKind::ColorPicker | ToolKind::Screenshot)
         {

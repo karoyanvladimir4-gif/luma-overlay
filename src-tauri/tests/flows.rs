@@ -1439,6 +1439,64 @@ fn laser_pointer_trail_animates_and_expires() {
 }
 
 #[test]
+fn laser_trail_fades_smoothly_and_clears_on_tool_switch() {
+    let mut e = make_engine(ToolKind::Laser);
+    for i in 0..10 {
+        e.pointer_move(
+            Point::new(100.0 + i as f32 * 12.0, 100.0 + ((i % 3) as f32) * 8.0),
+            mods(),
+            1000.0 + i as f64 * 16.0,
+        );
+    }
+    let opts = |now_ms: f64| RenderOptions {
+        now_ms,
+        show_interaction_ui: false,
+        allow_grid: false,
+        grid_light: true,
+        caret_visible: false,
+        accent: [10, 132, 255],
+    };
+    let alpha_sum = |pixmap: &tiny_skia::Pixmap| -> u64 {
+        pixmap.data().chunks_exact(4).map(|p| u64::from(p[3])).sum()
+    };
+
+    // Each rendered frame uses the current time: the trail must visibly fade
+    // from frame to frame, not stay frozen until the next input event.
+    let mut early = tiny_skia::Pixmap::new(400, 300).unwrap();
+    e.render_active(&mut early, Point::new(0.0, 0.0), (400, 300), &opts(1200.0));
+    let alpha_early = alpha_sum(&early);
+    let mut late = tiny_skia::Pixmap::new(400, 300).unwrap();
+    e.render_active(&mut late, Point::new(0.0, 0.0), (400, 300), &opts(1600.0));
+    let alpha_late = alpha_sum(&late);
+    assert!(alpha_early > 0, "laser frame should draw pixels");
+    assert!(
+        alpha_late > 0 && alpha_late < alpha_early,
+        "laser trail should fade over time: {alpha_early} -> {alpha_late}"
+    );
+
+    // A final animation frame after expiry erases the trail completely.
+    let mut cleanup = tiny_skia::Pixmap::new(400, 300).unwrap();
+    let animating = e.render_active(
+        &mut cleanup,
+        Point::new(0.0, 0.0),
+        (400, 300),
+        &opts(1900.0),
+    );
+    assert!(
+        !animating,
+        "expired laser needs no more frames after cleanup"
+    );
+    assert_eq!(alpha_sum(&cleanup), 0, "expired laser trail must be erased");
+
+    // Picking another tool clears any remaining laser trail immediately.
+    e.pointer_move(Point::new(150.0, 120.0), mods(), 2000.0);
+    assert_eq!(e.laser_point_count(), 1);
+    e.set_tool(ToolKind::Pen);
+    assert_eq!(e.laser_point_count(), 0);
+    assert!(!e.has_animation(2000.0));
+}
+
+#[test]
 fn spotlight_ruler_and_sticky_objects_render() {
     let mut e = make_engine(ToolKind::Spotlight);
     drag(

@@ -5005,9 +5005,29 @@ impl OverlayRuntime {
             self.sync_scene_surfaces();
             self.scene_dirty = true;
         }
-        // Auto-shape: while the pointer is held still the stroke turns into a
-        // clean shape preview even without any further mouse event.
         if self.active {
+            // Animation frames (laser trail fade, stroke → shape morph) are
+            // driven by this timer: mark the surface showing the active canvas
+            // dirty so the frame is actually re-rendered. `laser_point_count`
+            // covers the final cleanup frame after the last point has expired
+            // (has_animation() is already false then, but the faded trail must
+            // still be erased from the overlay).
+            let needs_animation_frame = animation_redraw_needed(
+                self.engine.has_animation(now),
+                self.engine.laser_point_count(),
+            );
+            if needs_animation_frame && !self.region_selecting() {
+                match self.engine.active {
+                    CanvasKind::Panel => {
+                        if self.panel.as_ref().is_some_and(|p| p.visible) {
+                            self.panel_dirty = true;
+                        }
+                    }
+                    CanvasKind::Desktop => self.scene_dirty = true,
+                }
+            }
+            // Auto-shape: while the pointer is held still the stroke turns into a
+            // clean shape preview even without any further mouse event.
             if let Some(canvas) = self.engine.auto_shape_tick(now) {
                 match canvas {
                     CanvasKind::Panel => self.panel_dirty = true,
@@ -6170,10 +6190,28 @@ mod imm {
     }
 }
 
+/// Whether an animation timer tick must re-render the active surface. The
+/// engine's `has_animation` goes false as soon as the last laser point ages
+/// out, but the points still exist until `render_active` trims them, so one
+/// final cleanup frame is required to erase the faded trail.
+fn animation_redraw_needed(has_animation: bool, laser_points: usize) -> bool {
+    has_animation || laser_points > 0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::tablet::pointer_id_from_wparam;
+
+    #[test]
+    fn animation_redraw_covers_laser_fade_and_cleanup_frame() {
+        assert!(!animation_redraw_needed(false, 0));
+        assert!(animation_redraw_needed(true, 0));
+        assert!(animation_redraw_needed(true, 4));
+        // Last point already expired (has_animation == false) but the stale
+        // trail must still get one frame that trims it and clears the screen.
+        assert!(animation_redraw_needed(false, 4));
+    }
 
     #[test]
     fn utf16_input_decodes_bmp_characters() {

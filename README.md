@@ -12,7 +12,7 @@ A native Windows desktop drawing overlay written in Rust. Press a hotkey, annota
 ![Rust 1.100.1](https://img.shields.io/badge/Rust-1.100.1%20pinned-f74c00?style=flat-square&logo=rust&logoColor=white)
 ![UI: Tauri 2 / WebView2](https://img.shields.io/badge/UI-Tauri%202%20%2F%20WebView2-24C8DB?style=flat-square)
 ![License: MIT](https://img.shields.io/badge/license-MIT-2ea44f?style=flat-square)
-![Tests: 514 passing](https://img.shields.io/badge/tests-514%20passing-2ea44f?style=flat-square)
+![Tests: 515 passing](https://img.shields.io/badge/tests-515%20passing-2ea44f?style=flat-square)
 ![Version: 1.2.3](https://img.shields.io/badge/version-1.2.3-blue?style=flat-square)
 
 <img src="docs/screenshots/overview-light.png" alt="Luma Overlay settings window — Draft Light theme" width="920">
@@ -38,6 +38,7 @@ The overlay itself is pure native Win32 and Rust. The settings window is a light
 - **Drafts survive tool changes.** Switching to another tool, deactivating the overlay or interrupting a drawing now commits a valid freeform draft (3+ corners) as a normal shape instead of discarding it.
 - **Live corner editing.** With the Select tool, a selected freeform shape shows round corner handles: drag any corner to reshape it (other corners stay fixed, even on rotated shapes), double-click an edge to add a corner, Alt+click a corner to remove it, and Undo/Redo covers every edit. Corner and resize handles no longer fight each other.
 - **Clearer drawing feedback.** The freeform rubber-band preview follows the cursor live, previews the fill, shows every placed corner, highlights the first corner when it can close the shape, and turns the cursor into a hand over the close target. The “What's new” dialog now highlights the feature in all 13 languages.
+- **Laser pointer fixed.** The trail now fades smoothly frame by frame (previously the animation timer re-armed without repainting, leaving the trail frozen until the next input), the final cleanup frame erases expired points, and switching to another tool clears the trail immediately.
 
 Previous release **1.2.2** added image objects, history jump, export v2 (BMP, PNG DPI, watermark, templates), tool presets 1–9, z-order steps, alignment/distribution, settings profiles and the “What's new” dialog — see [docs/CHANGELOG.md](docs/CHANGELOG.md).
 
@@ -312,7 +313,7 @@ node scripts/e2e-smoke.cjs dist\Luma-Overlay-1.2.3.exe
 
 **Engineering backbone**
 
-- **514 Rust tests passing** (424 unit + 6 backdrop + 4 contracts + 61 flows + 1 golden + 7 property + 1 short soak + 10 tablet; one long soak is `ignored` by default), plus setup-tools unit tests, 26 silent setup-tool scenarios, 4 GUI scenarios, **52 Node UI tests**, and an i18n audit over 969 keys × 13 locales.
+- **515 Rust tests passing** (424 unit + 6 backdrop + 4 contracts + 62 flows + 1 golden + 7 property + 1 short soak + 10 tablet; one long soak is `ignored` by default), plus setup-tools unit tests, 26 silent setup-tool scenarios, 4 GUI scenarios, **52 Node UI tests**, and an i18n audit over 969 keys × 13 locales.
 - **Golden-image, property/fuzz, soak and fault tests**, a real-WebView2 E2E smoke (11 pages, palette, wizard, export, sessions, hotkeys, i18n, CSP console check, soak) and a GDI/USER handle leak check.
 - **Performance gate** — `benchmarks/baseline.json` + `scripts/bench-check.cjs` fail CI on a median regression above 20 % over 10 benchmarks; on the reference machine a dirty swizzle is ≈16.7 µs vs 810.9 µs full-frame, and a cached frame with 240 objects is ≈112.8 µs vs 11.45 ms for a full scene render.
 - **CI** (`.github/workflows/ci.yml`) runs formatting, `clippy -D warnings`, Rust tests, benchmark gate, soak, JS tests, i18n audit, `cargo-deny`, `cargo-audit`, Tauri build, setup-tools E2E/GUI tests, portable `--selfcheck`, SBOM and artifact checks.

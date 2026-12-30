@@ -10,7 +10,7 @@
 |---|---|
 | `cargo fmt --manifest-path src-tauri/Cargo.toml --check` | PASS |
 | `cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets --locked -- -D warnings` | PASS, 0 предупреждений |
-| `cargo test --manifest-path src-tauri/Cargo.toml --all-targets --locked` | PASS: **514 passed, 0 failed, 1 ignored** (длинный soak) |
+| `cargo test --manifest-path src-tauri/Cargo.toml --all-targets --locked` | PASS: **515 passed, 0 failed, 1 ignored** (длинный soak) |
 | `cargo test -p luma-setup-tools --locked` | PASS: 24 теста |
 | `cargo test -p luma-setup-tools --features test-hooks --locked` | PASS: 24 теста |
 | `node --check ui/app.js` | PASS |
@@ -24,7 +24,7 @@
 ### 1.2. Rust-тесты приложения (`luma-overlay`)
 
 - **381 модульных тестов** (`src-tauri/src/**`): рендер и слоистый `SceneCache`, dirty-rect, SIMD swizzle/fill (AVX2/SSE2/scalar equivalence), пространственный индекс, LRU-кэши, `perf`, `memory` (trim при давлении и простое), `tablet` (декодирование давления/наклона/флагов пера, palm rejection), геометрия, объекты, история с бюджетом памяти, smooth-штрих, текст/раскладка, иконки, экспорт, хоткеи (chord/state/manager/actions, адаптивный watchdog), настройки (миграция v1→v2, `sanitize`), атомарное хранилище и бэкапы, сессии `.luma`, CLI, self-check, i18n, конфигурация окон.
-- **`tests/flows.rs`** — 61 интеграционных сценариев движка и контроллера: рисование, фигуры, текст, стикеры, маркеры, spotlight, undo/redo, сессии и восстановление, DSL, экспорт, память истории, быстрые действия.
+- **`tests/flows.rs`** — 62 интеграционных сценария движка и контроллера: рисование, фигуры, текст, стикеры, маркеры, spotlight, undo/redo, сессии и восстановление, DSL, экспорт, память истории, быстрые действия.
 - **`tests/backdrop.rs`** — 6 тестов фона: прозрачность 0–100 %, Paper `#FFFFFF`, все режимы, сохранение фона при кэше, сброс кэша при смене настроек, политика режимов мыши.
 - **`tests/tablet.rs`** — 9 тестов планшета: давление в каждой точке штриха, наклон, перевёрнутый ластик, боковая кнопка, palm rejection, связность Windows Ink-констант в runtime, сохранение настроек.
 - **`tests/property.rs`** — 7 property/fuzz-тестов (геометрия, сериализация `.luma`, валидация, DSL, цвета, кодирование/декодирование).
